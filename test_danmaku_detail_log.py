@@ -1,7 +1,9 @@
 import json
 import os
+import re
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -77,6 +79,102 @@ class EpisodeDetailLogTests(unittest.TestCase):
         self.assertEqual(get.call_count, 2)
         self.assertEqual(logger.record.call_args_list[0].args, ("missevan", "93038", "1", "第一集", 2, True))
         self.assertEqual(logger.record.call_args_list[1].args, ("missevan", "93038", "2", "第二集", None, False))
+
+    def test_missevan_combined_parser_matches_previous_counts_and_raw_uid_rules(self):
+        samples = [
+            '<i/>',
+            '<d p="0,0,0,0,0,0,u"/>',
+            '<i><d p="0,0,0,0,0,0,u">a</d><d p="0,0,0,0,0,0,u">b</d></i>',
+            '<i><d/><d p=""/><d p="short"/><d p="0,0,0,0,0,0,"/></i>',
+            '<i><d p="0,0,0,0,0,0,用户">中文 &amp; 弹幕</d></i>',
+            '<i><d p="0,0,0,0,0,0,a&amp;b"/><d p="0,0,0,0,0,0,a&#38;b"/></i>',
+            # The old regex deliberately only sees p first, with double quotes.
+            '<i><d x="1" p="0,0,0,0,0,0,u"/><d p=\'0,0,0,0,0,0,v\'/></i>',
+            '<i><d\np="0,0,0,0,0,0,u"/><d p="0,0,0,0,0,0,a\nb"/></i>',
+            '<i><group><d p="0,0,0,0,0,0,u"/></group></i>',
+            '<i><d p="0,0,0,0,0,0,u" xmlns="urn:test"/></i>',
+            '<i xmlns:n="urn:test"><n:d p="0,0,0,0,0,0,v"/><d p="0,0,0,0,0,0,u"/></i>',
+            '<?xml version="1.0" encoding="UTF-8"?><i><d p="0,0,0,0,0,0,u"/></i>',
+            '<?xml version="1.0" encoding="GBK"?><i><d p="0,0,0,0,0,0,用户"/></i>',
+            '\ufeff<i><d p="0,0,0,0,0,0,u"/></i>',
+            '<i><!-- <d p="0,0,0,0,0,0,comment"> --><d/></i>',
+            '<i><![CDATA[<d p="0,0,0,0,0,0,cdata">]]><d/></i>',
+            '<i><?test <d p="0,0,0,0,0,0,instruction">?><d/></i>',
+            '<!DOCTYPE i [<!ENTITY entry \'<d p="0,0,0,0,0,0,entity"/>\'>]><i>&entry;</i>',
+        ]
+        for xml in samples:
+            with self.subTest(xml=xml):
+                # Frozen reference for the pre-optimization implementation.
+                root = ET.fromstring(xml)
+                expected_count = sum(1 for _ in root.iter("d"))
+                expected_uids = {"previous-episode"}
+                for match in re.finditer(r'<d p="([^"]+)"', xml):
+                    parts = match[1].split(",")
+                    if len(parts) > 6 and parts[6]:
+                        expected_uids.add(parts[6])
+                actual_uids = {"previous-episode"}
+                count = ranks._parse_missevan_dm_xml_with_count(xml, actual_uids)
+                self.assertEqual((count, actual_uids), (expected_count, expected_uids))
+
+    def test_missevan_detail_rows_and_cross_episode_uid_deduplication_are_unchanged(self):
+        episodes = [{"sound_id": "1", "need_pay": 1, "name": "第一集"},
+                    {"sound_id": "2", "need_pay": 1, "name": "第二集"}]
+        xmls = ['<i><d p="0,0,0,0,0,0,u1"/><d p="0,0,0,0,0,0,u1"/><d p="short"/></i>',
+                '<i><d p="0,0,0,0,0,0,u1"/><d p="0,0,0,0,0,0,u2"/><d/></i>']
+        with tempfile.TemporaryDirectory() as tmp:
+            journal = EpisodeDetailLog(Path(tmp), "2026-11-17", "run")
+            entry = {}
+            with (
+                patch.object(ranks, "DANMAKU_DETAIL_LOG", journal),
+                patch.object(ranks.requests, "get", side_effect=[Mock(text=xml) for xml in xmls]) as get,
+                patch.object(ranks.time, "sleep"),
+                patch("builtins.print"),
+                patch.object(ranks.ET, "fromstring", side_effect=AssertionError("unexpected XML tree")),
+            ):
+                ranks._fetch_missevan_danmaku(None, episodes, entry, drama_id="93038")
+            rows = [json.loads(line) for line in journal.path.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(entry["danmaku_uid_count"], 2)
+        self.assertEqual(entry["PaidEpisodesCount"], 2)
+        self.assertEqual(get.call_count, 2)
+        self.assertEqual(
+            [(row["drama_id"], row["episode_id"], row["episode_title"], row["fetched_count"],
+              row["complete"], row["attempt"], row["run_id"]) for row in rows],
+            [("93038", "1", "第一集", 3, True, 1, "run"),
+             ("93038", "2", "第二集", 3, True, 1, "run")],
+        )
+
+    def test_missevan_invalid_xml_preserves_uids_and_logs_incomplete_episode(self):
+        for xml in ['<i><d p="0,0,0,0,0,0,new"/>', '<html><d p="0,0,0,0,0,0,new"/></html>']:
+            with self.subTest(xml=xml):
+                uids = {"previous-episode"}
+                with self.assertRaises((ValueError, ranks.expat.ExpatError)):
+                    ranks._parse_missevan_dm_xml_with_count(xml, uids)
+                self.assertEqual(uids, {"previous-episode"})
+                logger = Mock()
+                entry = {"danmaku_uid_count": 99}
+                with (
+                    patch.object(ranks, "DANMAKU_DETAIL_LOG", logger),
+                    patch.object(ranks.requests, "get", return_value=Mock(text=xml)),
+                    patch.object(ranks.time, "sleep"),
+                    patch("builtins.print"),
+                ):
+                    with self.assertRaises(ranks.DanmakuRefreshError):
+                        ranks._fetch_missevan_danmaku(
+                            None, [{"sound_id": "1", "need_pay": 1}], entry, drama_id="93038",
+                        )
+                self.assertEqual(entry["danmaku_uid_count"], 99)
+                logger.record.assert_called_once_with("missevan", "93038", "1", "", None, False)
+
+    def test_missevan_without_detail_log_keeps_legacy_unvalidated_parser(self):
+        entry = {}
+        with (
+            patch.object(ranks, "DANMAKU_DETAIL_LOG", None),
+            patch.object(ranks.requests, "get", return_value=Mock(text='<d p="0,0,0,0,0,0,u">')),
+            patch.object(ranks.time, "sleep"),
+            patch("builtins.print"),
+        ):
+            ranks._fetch_missevan_danmaku(None, [{"sound_id": "1", "need_pay": 1}], entry)
+        self.assertEqual(entry["danmaku_uid_count"], 1)
 
     def test_manbo_retries_replace_short_page_counts_and_reuse_complete_pages(self):
         progress = {}

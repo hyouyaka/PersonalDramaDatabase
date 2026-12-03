@@ -13,6 +13,7 @@ import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from xml.parsers import expat
 
 import requests
 
@@ -1785,12 +1786,9 @@ def _fetch_missevan_danmaku(requester: MissevanRequester, episodes: list[dict] |
             resp = requests.get(dm_url, headers=MISSEVAN_HEADERS, timeout=30)
             resp.raise_for_status()
             if DANMAKU_DETAIL_LOG is not None:
-                root = ET.fromstring(resp.text)
-                if root.tag not in ("i", "d"):
-                    raise ValueError("invalid Missevan danmaku XML root")
-                fetched_count = sum(1 for _ in root.iter("d"))
-                del root
-            _parse_missevan_dm_xml(resp.text, uid_set)
+                fetched_count = _parse_missevan_dm_xml_with_count(resp.text, uid_set)
+            else:
+                _parse_missevan_dm_xml(resp.text, uid_set)
             success_sounds += 1
             complete = True
         except requests.HTTPError as exc:
@@ -1822,6 +1820,52 @@ def _parse_missevan_dm_xml(xml_text: str, uid_set: set[str]) -> None:
         parts = match.group(1).split(",")
         if len(parts) > 6 and parts[6]:
             uid_set.add(parts[6])
+
+
+def _parse_missevan_dm_xml_with_count(xml_text: str, uid_set: set[str]) -> int:
+    """Count XML entries and collect legacy raw UIDs without building a tree."""
+    # Comments, CDATA, DTDs and processing instructions can contain text matched
+    # by the legacy UID regex. A normal XML declaration still uses the fast path.
+    # Preserve those uncommon payloads exactly rather than interpreting them anew.
+    if "<!" in xml_text or re.search(r'<\?(?!xml(?:\s|\?>))', xml_text):
+        root = ET.fromstring(xml_text)
+        if root.tag not in ("i", "d"):
+            raise ValueError("invalid Missevan danmaku XML root")
+        count = sum(1 for _ in root.iter("d"))
+        _parse_missevan_dm_xml(xml_text, uid_set)
+        return count
+
+    xml_bytes = xml_text.encode("utf-8")
+    parser = expat.ParserCreate(encoding="utf-8", namespace_separator="}")
+    raw_uid_pattern = re.compile(rb'<d p="([^"]+)"')
+    episode_uids: set[str] = set()
+    count = 0
+    root_seen = False
+
+    def start_element(name: str, _attributes: dict[str, str]) -> None:
+        nonlocal count, root_seen
+        if not root_seen:
+            if name not in ("i", "d"):
+                raise ValueError("invalid Missevan danmaku XML root")
+            root_seen = True
+        if name == "d":
+            count += 1
+        # Use the original bytes: XML attribute decoding, quote styles and
+        # attribute ordering must not change the existing UID deduplication.
+        match = raw_uid_pattern.match(xml_bytes, parser.CurrentByteIndex)
+        if match is not None:
+            parts = match[1].decode("utf-8").split(",")
+            if len(parts) > 6 and parts[6]:
+                episode_uids.add(parts[6])
+
+    parser.StartElementHandler = start_element
+    try:
+        parser.Parse(xml_bytes, True)
+    finally:
+        parser.StartElementHandler = None  # Break the parser/callback reference cycle.
+    # The old path validated the entire XML before adding any episode UIDs.
+    uid_set.update(episode_uids)
+    return count
 
 
 # ---------------------------------------------------------------------------
