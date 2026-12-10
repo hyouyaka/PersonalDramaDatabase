@@ -27,10 +27,12 @@ from platform_sync import (
     MissevanRequester,
     all_sound_ids,
     checked_missevan_info,
+    fetch_missevan_fallback_view_count,
     first_main_episode_sound_id,
     iter_missevan_nodes,
     load_cache,
     load_json,
+    missevan_view_count,
     normalize,
     pick_first_episode_month,
     preferred_sound_id,
@@ -328,6 +330,7 @@ def run_archive_retry_queue(
     request_one,
     on_success,
     on_archive,
+    on_request_error=None,
     retry_delays: tuple[float, ...] | None = None,
     monotonic=time.monotonic,
     sleep=time.sleep,
@@ -353,6 +356,8 @@ def run_archive_retry_queue(
         except Exception as exc:
             reason = archive_reason(platform, exc=exc)
             if reason is None:
+                if on_request_error is not None and on_request_error(item, exc):
+                    continue
                 raise
             enqueue(item, 1, reason)
             continue
@@ -374,6 +379,8 @@ def run_archive_retry_queue(
         except Exception as exc:
             reason = archive_reason(platform, exc=exc)
             if reason is None:
+                if on_request_error is not None and on_request_error(item, exc):
+                    continue
                 raise
             if next_request_number >= 4:
                 on_archive(item, reason)
@@ -403,7 +410,9 @@ def refresh_missevan_watch_counts(
     processed = 0
     skipped = 0
     archived = 0
-    failed = 0
+    failed_drama_ids: set[str] = set()
+    observed_counts: dict[str, dict] = {}
+    unsaved_observations: dict[str, dict] = {}
     retry_requests = 0
     pricing_skipped = 0
     create_time_checked = 0
@@ -418,7 +427,9 @@ def refresh_missevan_watch_counts(
             "processed": processed,
             "skipped": skipped,
             "archived": archived,
-            "failed": failed,
+            "failed": len(failed_drama_ids),
+            "failed_drama_ids": sorted(failed_drama_ids),
+            "observed_counts": observed_counts,
             "request_count": requester.request_count,
             "last_backoff_seconds": requester.last_backoff_seconds,
             "archive_retry_requests": retry_requests,
@@ -461,13 +472,57 @@ def refresh_missevan_watch_counts(
             f"[猫耳] 正在刷新 ID={drama_id} "
             f"(作品 {target_positions[drama_id]}/{len(target_drama_ids)}, 请求 {request_number}/4)"
         )
-        return requester.request_json(f"https://www.missevan.com/dramaapi/getdrama?drama_id={drama_id}")
+        payload = requester.request_json(f"https://www.missevan.com/dramaapi/getdrama?drama_id={drama_id}")
+        checked_missevan_info(payload, drama_id)
+        return payload
+
+    def fallback_count(drama_id: str, reason: str) -> int | None:
+        contexts = drama_contexts[drama_id]
+        node = next((node for _, _, node in contexts if node.get("soundIds")), contexts[0][2])
+        failed_drama_ids.add(drama_id)
+        count = fetch_missevan_fallback_view_count(requester, drama_id, node, reason=reason)
+        if count is not None:
+            failed_drama_ids.discard(drama_id)
+        return count
+
+    def save_count(drama_id: str, count: int, name: str = "") -> None:
+        previous = cache["counts"].get(drama_id) or {}
+        entry = {
+            "name": name or normalize(previous.get("name")) or normalize(drama_contexts[drama_id][0][2].get("title")),
+            "view_count": count,
+            "fetched_at": datetime.now(UTC).isoformat(),
+        }
+        cache["counts"][drama_id] = entry
+        observed_counts[drama_id] = entry
+        unsaved_observations[drama_id] = entry
+
+    def recover_count(drama_id: str, reason: str) -> None:
+        nonlocal processed, pricing_skipped
+        count = fallback_count(drama_id, reason)
+        if count is None:
+            return
+        save_count(drama_id, count)
+        processed += 1
+        pricing_skipped += 1
+        if processed % 20 == 0:
+            save_cache(MISSEVAN_COUNTS_PATH, cache, pending_observations=unsaved_observations)
+
+    def on_request_error(drama_id: str, exc: Exception) -> bool:
+        if "HTTP_418" in str(exc):
+            return False
+        recover_count(drama_id, str(exc))
+        return True
 
     def on_success(drama_id: str, payload: dict) -> None:
         nonlocal processed, pricing_skipped
         nonlocal create_time_checked, create_time_updated, create_time_still_missing
         info = checked_missevan_info(payload, drama_id)
         drama = info.get("drama") or {}
+        count = missevan_view_count(drama)
+        if count is None:
+            count = fallback_count(drama_id, "getdrama 未返回有效播放量")
+        if count is not None:
+            save_count(drama_id, count, normalize(drama.get("name")))
         pricing_fields, pricing_complete = missevan_pricing_observation(drama)
         info_fields = dict(pricing_fields)
         cover = normalize(drama.get("cover"))
@@ -505,17 +560,12 @@ def refresh_missevan_watch_counts(
                     context_node[field] = value
         if not pricing_complete:
             pricing_skipped += 1
-        cache["counts"][drama_id] = {
-            "name": normalize(drama.get("name")),
-            "view_count": None if drama.get("view_count") is None else int(drama["view_count"]),
-            "fetched_at": utc_now(),
-        }
         processed += 1
         if processed % 20 == 0:
-            save_cache(MISSEVAN_COUNTS_PATH, cache)
+            save_cache(MISSEVAN_COUNTS_PATH, cache, pending_observations=unsaved_observations)
 
     def on_archive(drama_id: str, reason: str) -> None:
-        nonlocal archived, failed
+        nonlocal archived
         contexts = drama_contexts.get(drama_id, [])
         title = normalize(contexts[0][2].get("title")) if contexts else ""
         if ARCHIVE_ENABLED["missevan"]:
@@ -527,19 +577,12 @@ def refresh_missevan_watch_counts(
             print(f"[猫耳] 4次HTTP 403后归档 ID={drama_id} title={title}")
             return
 
-        previous = (cache.get("counts") or {}).get(drama_id) or {}
-        cache["counts"][drama_id] = {
-            "name": normalize(previous.get("name")) or title,
-            "view_count": None,
-            "fetched_at": utc_now(),
-        }
-        failed += 1
-        print(f"[猫耳] 4次HTTP 403，统计失败并记录null ID={drama_id} title={title}")
+        recover_count(drama_id, f"连续4次 {reason}")
 
     def save_progress() -> None:
         if archive_candidates:
             apply_local_archive_candidates("missevan", store, cache, archive_candidates)
-        save_cache(MISSEVAN_COUNTS_PATH, cache)
+        save_cache(MISSEVAN_COUNTS_PATH, cache, pending_observations=unsaved_observations)
         save_missevan_store(MISSEVAN_INFO_PATH, store)
 
     try:
@@ -550,6 +593,7 @@ def refresh_missevan_watch_counts(
             request_one=request_one,
             on_success=on_success,
             on_archive=on_archive,
+            on_request_error=on_request_error,
         )
         retry_requests = retry_stats["retry_requests"]
     except Exception as exc:
@@ -575,6 +619,9 @@ def refresh_manbo_watch_counts(
     processed = 0
     skipped = 0
     archived = 0
+    failed_drama_ids: set[str] = set()
+    observed_counts: dict[str, dict] = {}
+    unsaved_observations: dict[str, dict] = {}
     retry_requests = 0
     pricing_skipped = 0
     create_time_checked = 0
@@ -641,18 +688,32 @@ def refresh_manbo_watch_counts(
                 record[field] = value
         if not pricing_complete:
             pricing_skipped += 1
-        cache["counts"][drama_id] = {
-            "name": normalize(data.get("title") or record.get("name")),
-            "view_count": None if data.get("watchCount") is None else int(data["watchCount"]),
-            "fetched_at": utc_now(),
-        }
+        if data.get("watchCount") is None:
+            failed_drama_ids.add(drama_id)
+            print(f"[漫播] dramaId 未返回播放量 ID={drama_id}")
+        else:
+            entry = {
+                "name": normalize(data.get("title") or record.get("name")),
+                "view_count": int(data["watchCount"]),
+                "fetched_at": datetime.now(UTC).isoformat(),
+            }
+            cache["counts"][drama_id] = entry
+            observed_counts[drama_id] = entry
+            unsaved_observations[drama_id] = entry
         processed += 1
         if processed % 50 == 0:
-            save_cache(MANBO_COUNTS_PATH, cache)
+            save_cache(MANBO_COUNTS_PATH, cache, pending_observations=unsaved_observations)
 
     def on_archive(record: dict, reason: str) -> None:
         nonlocal archived
         drama_id = str(record.get("dramaId") or "").strip()
+        if not ARCHIVE_ENABLED["manbo"]:
+            failed_drama_ids.add(drama_id)
+            print(
+                f"[漫播] 通过 dramaId 查询播放量失败 ID={drama_id} "
+                f"title={normalize(record.get('name'))} reason=连续4次 {reason}"
+            )
+            return
         archive_candidates[drama_id] = {
             "archivedAt": utc_now(),
             "archivedReason": reason,
@@ -666,7 +727,7 @@ def refresh_manbo_watch_counts(
     def save_progress() -> None:
         if archive_candidates:
             apply_local_archive_candidates("manbo", store, cache, archive_candidates)
-        save_cache(MANBO_COUNTS_PATH, cache)
+        save_cache(MANBO_COUNTS_PATH, cache, pending_observations=unsaved_observations)
         save_json(MANBO_INFO_PATH, store)
 
     try:
@@ -687,6 +748,9 @@ def refresh_manbo_watch_counts(
         "processed": processed,
         "skipped": skipped,
         "archived": archived,
+        "failed": len(failed_drama_ids),
+        "failed_drama_ids": sorted(failed_drama_ids),
+        "observed_counts": observed_counts,
         "archive_retry_requests": retry_requests,
         "pricing_checked": processed - pricing_skipped,
         "pricing_skipped": pricing_skipped,
@@ -716,6 +780,7 @@ def print_manbo_stats(stats: dict) -> None:
     print("漫播 watch counts processed:", stats["processed"])
     print("漫播 watch counts skipped:", stats["skipped"])
     print("漫播 watch counts archived:", stats.get("archived", 0))
+    print("漫播 watch counts failed:", stats.get("failed", 0))
     print("漫播 archive retry requests:", stats.get("archive_retry_requests", 0))
     print("漫播 pricing checked:", stats.get("pricing_checked", 0))
     print("漫播 pricing skipped:", stats.get("pricing_skipped", 0))
@@ -756,6 +821,7 @@ def publish_refresh_results(platforms: list[str] | tuple[str, ...], refresh_resu
             platform,
             path,
             excluded_drama_ids=set(watch_archive.get("records") or {}),
+            observed_counts=result.get("observed_counts", {}),
         )
 
 

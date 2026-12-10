@@ -5,6 +5,7 @@ from pathlib import Path
 from unittest.mock import Mock, call
 
 import sync_new_drama_ids
+from platform_sync import pending_watchcount_dir, save_cache
 from test_upstash_v2 import FakeUpstash
 
 
@@ -427,6 +428,95 @@ class WatchcountSyncTests(unittest.TestCase):
         self.assertNotIn("200", json.loads(fake.strings[fake.latest_key])["counts"])
         self.assertEqual(sum(command[0] == "EVAL" for command in fake.commands), 1)
 
+    def test_targeted_publish_writes_only_observed_counts_to_history(self) -> None:
+        fake = WatchcountFakeUpstash()
+        previous = {"name": "剧", "view_count": 12, "fetched_at": "2026-07-03T00:00:00+00:00"}
+        fresh = {"name": "另一部剧", "view_count": 100, "fetched_at": "2026-07-10T04:00:00+00:00"}
+        old_points = json.loads(fake.hashes[fake.history_key]["100"])["points"]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self.write_cache(tmp, {
+                "_meta": {"updated_at": "2026-07-10T04:06:41+00:00"},
+                "counts": {"100": previous, "200": fresh},
+            })
+            sync_new_drama_ids.upload_watchcount_file(
+                "missevan", path, upstash=fake, observed_counts={"200": fresh}
+            )
+
+        self.assertEqual(json.loads(fake.strings[fake.latest_key])["counts"]["100"], previous)
+        self.assertEqual(json.loads(fake.hashes[fake.history_key]["100"])["points"], old_points)
+        self.assertEqual(json.loads(fake.hashes[fake.history_key]["200"])["points"][-1], ["2026-07-10", 100])
+
+    def test_pending_history_replays_multiple_dates_after_local_cache_replacement(self) -> None:
+        fake = WatchcountFakeUpstash()
+        latest_entry = {"name": "剧", "view_count": 44, "fetched_at": "2026-07-11T08:00:00+00:00"}
+        fake.strings[fake.latest_key] = json.dumps({
+            "_meta": {"updated_at": "2026-07-11T08:00:00+00:00"},
+            "counts": {"100": latest_entry},
+        })
+        old_history = json.loads(fake.hashes[fake.history_key]["100"])
+        old_history["points"].append(["2026-07-11", 44])
+        fake.hashes[fake.history_key]["100"] = json.dumps(old_history, ensure_ascii=False, separators=(",", ":"))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "missevan-watch-counts.json"
+            for amount, timestamp in (
+                (30, "2026-07-09T23:00:00+00:00"),
+                (35, "2026-07-10T22:00:00+00:00"),
+                (32, "2026-07-10T02:00:00+00:00"),
+                (41, "2026-07-11T02:00:00+00:00"),
+            ):
+                entry = {"name": "剧", "view_count": amount, "fetched_at": timestamp}
+                save_cache(path, {"counts": {"100": entry}}, pending_observations={"100": entry})
+            path.write_text(fake.strings[fake.latest_key], encoding="utf-8")
+            sync_new_drama_ids.upload_watchcount_file("missevan", path, upstash=fake, observed_counts={})
+            self.assertEqual(list(pending_watchcount_dir(path).glob("*.json")), [])
+
+        latest = json.loads(fake.strings[fake.latest_key])["counts"]["100"]
+        points = json.loads(fake.hashes[fake.history_key]["100"])["points"]
+        self.assertEqual(latest, latest_entry)
+        self.assertEqual(points[-3:], [["2026-07-09", 30], ["2026-07-10", 35], ["2026-07-11", 44]])
+
+    def test_pending_history_compares_capture_times_after_newer_day_is_published(self) -> None:
+        for pending_value, pending_time, expected in (
+            (10, "2026-07-10T23:40:00+00:00", 20),
+            (15, "2026-07-10T23:55:00+00:00", 15),
+        ):
+            with self.subTest(pending_time=pending_time), tempfile.TemporaryDirectory() as tmp:
+                fake = WatchcountFakeUpstash()
+                retry_path = Path(tmp) / "retry-watch-counts.json"
+                other_path = Path(tmp) / "other-watch-counts.json"
+
+                def save_observation(path, number, sampled_at):
+                    entry = {"name": "目标剧", "view_count": number, "fetched_at": sampled_at}
+                    save_cache(path, {"counts": {"100": entry}}, pending_observations={"100": entry})
+                    return entry
+
+                def lose_publish_response(command):
+                    result = fake(command)
+                    if command[0] == "EVAL":
+                        raise ConnectionError("lost publish response")
+                    return result
+
+                save_observation(retry_path, pending_value, pending_time)
+                if pending_value == 10:
+                    with self.assertRaisesRegex(ConnectionError, "lost publish response"):
+                        sync_new_drama_ids.upload_watchcount_file(
+                            "missevan", retry_path, upstash=lose_publish_response, observed_counts={},
+                        )
+                self.assertEqual(len(list(pending_watchcount_dir(retry_path).glob("*.json"))), 1)
+                save_observation(other_path, 20, "2026-07-10T23:50:00+00:00")
+                sync_new_drama_ids.upload_watchcount_file("missevan", other_path, upstash=fake, observed_counts={})
+                latest = save_observation(other_path, 30, "2026-07-11T00:05:00+00:00")
+                sync_new_drama_ids.upload_watchcount_file("missevan", other_path, upstash=fake, observed_counts={})
+
+                sync_new_drama_ids.upload_watchcount_file("missevan", retry_path, upstash=fake, observed_counts={})
+
+                history = json.loads(fake.hashes[fake.history_key]["100"])
+                self.assertEqual(history["points"][-2:], [["2026-07-10", expected], ["2026-07-11", 30]])
+                expected_time = "2026-07-10T23:50:00+00:00" if expected == 20 else pending_time
+                self.assertEqual(history["fetched_at_by_date"]["2026-07-10"], expected_time)
+                self.assertEqual(json.loads(fake.strings[fake.latest_key])["counts"]["100"], latest)
+                self.assertEqual(list(pending_watchcount_dir(retry_path).glob("*.json")), [])
+
     def test_history_only_publish_retries_cas_conflict(self) -> None:
         fake = WatchcountFakeUpstash(conflict_once=True)
         with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch("builtins.print"):
@@ -437,6 +527,98 @@ class WatchcountSyncTests(unittest.TestCase):
             sync_new_drama_ids.upload_watchcount_file("missevan", path, upstash=fake)
 
         self.assertEqual(sum(command[0] == "EVAL" for command in fake.commands), 2)
+
+    def test_same_second_samples_use_same_winner_in_latest_and_history(self) -> None:
+        date = "2026-07-10"
+        sampled_at = f"{date}T09:00:00.123456+00:00"
+        for second_time, expected in ((sampled_at, 10), (f"{date}T09:00:00.123457+00:00", 20)):
+            with self.subTest(second_time=second_time), tempfile.TemporaryDirectory() as tmp:
+                fake = WatchcountFakeUpstash()
+                for path, count, timestamp in (
+                    (Path(tmp) / "first.json", 10, sampled_at),
+                    (Path(tmp) / "second.json", 20, second_time),
+                ):
+                    entry = {"name": "目标剧", "view_count": count, "fetched_at": timestamp}
+                    save_cache(path, {"counts": {"100": entry}}, pending_observations={"100": entry})
+                    sync_new_drama_ids.upload_watchcount_file("missevan", path, upstash=fake, observed_counts={})
+                    self.assertEqual(list(pending_watchcount_dir(path).glob("*.json")), [])
+
+                latest = json.loads(fake.strings[fake.latest_key])["counts"]["100"]
+                history = json.loads(fake.hashes[fake.history_key]["100"])
+                self.assertEqual(latest["view_count"], expected)
+                self.assertEqual(history["points"][-1], [date, expected])
+                self.assertEqual(history["fetched_at_by_date"][date], latest["fetched_at"])
+
+    def test_same_day_and_prior_day_pending_samples_use_their_own_capture_dates(self) -> None:
+        date = "2026-07-10"
+        for pending_hour, expected in ((21, 10), (22, 10), (23, 20)):
+            with self.subTest(pending_hour=pending_hour), tempfile.TemporaryDirectory() as tmp:
+                fake = WatchcountFakeUpstash()
+                path = Path(tmp) / "retry-watch-counts.json"
+                published = {"name": "已发布", "view_count": 10, "fetched_at": "2026-07-11T00:00:00+02:00"}
+                earlier_day = {"name": "前一天", "view_count": 7, "fetched_at": "2026-07-09T23:00:00+00:00"}
+                pending_time = f"{date}T{pending_hour}:00:00+00:00"
+                same_day = {"name": "待补发", "view_count": 20, "fetched_at": pending_time}
+                fake.strings[fake.latest_key] = json.dumps({
+                    "_meta": {"updated_at": published["fetched_at"]}, "counts": {"100": published},
+                })
+                cache = {"counts": {"100": same_day}}
+                save_cache(path, cache, pending_observations={"100": earlier_day})
+                save_cache(path, cache, pending_observations={"100": same_day})
+                sync_new_drama_ids.upload_watchcount_file("missevan", path, upstash=fake, observed_counts={})
+
+                self.assertFalse(list(pending_watchcount_dir(path).glob("*.json")))
+                latest = json.loads(fake.strings[fake.latest_key])["counts"]["100"]
+                history = json.loads(fake.hashes[fake.history_key]["100"])
+                self.assertEqual(latest, published if expected == 10 else same_day)
+                self.assertEqual(history["points"][-2:], [["2026-07-09", 7], [date, expected]])
+                self.assertEqual(history["fetched_at_by_date"]["2026-07-09"], earlier_day["fetched_at"])
+                self.assertEqual(
+                    history["fetched_at_by_date"][date],
+                    f"{date}T22:00:00+00:00" if expected == 10 else pending_time,
+                )
+
+                save_cache(path, cache, pending_observations={"100": earlier_day})
+                save_cache(path, cache, pending_observations={"100": same_day})
+                sync_new_drama_ids.upload_watchcount_file("missevan", path, upstash=fake, observed_counts={})
+                self.assertEqual(json.loads(fake.hashes[fake.history_key]["100"]), history)
+                self.assertEqual(json.loads(fake.strings[fake.latest_key])["counts"]["100"], latest)
+                self.assertFalse(list(pending_watchcount_dir(path).glob("*.json")))
+
+    def test_pending_publish_retries_cas_without_reverting_unrelated_remote_latest(self) -> None:
+        fake = WatchcountFakeUpstash()
+        old_entry = {"name": "另一部剧", "view_count": 10, "fetched_at": "2026-07-10T01:00:00+00:00"}
+        newer_entry = {"name": "另一部剧", "view_count": 30, "fetched_at": "2026-07-11T02:00:00+00:00"}
+        remote_only = {"name": "远端新剧", "view_count": 55, "fetched_at": "2026-07-11T02:00:00+00:00"}
+        pending = {"name": "目标剧", "view_count": 20, "fetched_at": "2026-07-10T03:00:00+00:00"}
+        initial = json.loads(fake.strings[fake.latest_key])
+        initial["counts"]["200"] = old_entry
+        fake.strings[fake.latest_key] = json.dumps(initial)
+        concurrent_published = False
+
+        def upstash(command):
+            nonlocal concurrent_published
+            if command[0] == "EVAL" and not concurrent_published:
+                concurrent_published = True
+                remote = json.loads(fake.strings[fake.latest_key])
+                remote["counts"].update({"200": newer_entry, "300": remote_only})
+                remote["_meta"]["updated_at"] = newer_entry["fetched_at"]
+                fake.strings[fake.latest_key] = json.dumps(remote)
+            return fake(command)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "missevan-watch-counts.json"
+            cache = {"_meta": {"updated_at": pending["fetched_at"]}, "counts": {"100": pending, "200": old_entry}}
+            save_cache(path, cache, pending_observations={"100": pending})
+            cache["_meta"]["updated_at"] = pending["fetched_at"]
+            path.write_text(json.dumps(cache), encoding="utf-8")
+            sync_new_drama_ids.upload_watchcount_file("missevan", path, upstash=upstash, observed_counts={})
+
+        self.assertEqual(sum(command[0] == "EVAL" for command in fake.commands), 2)
+        latest = json.loads(fake.strings[fake.latest_key])
+        self.assertEqual(latest["counts"], {"100": pending, "200": newer_entry, "300": remote_only})
+        self.assertEqual(latest["_meta"]["updated_at"], newer_entry["fetched_at"])
+        self.assertEqual(json.loads(fake.hashes[fake.history_key]["100"])["points"][-1], ["2026-07-10", 20])
 
     def test_history_only_publish_fails_before_write_when_history_is_missing(self) -> None:
         fake = WatchcountFakeUpstash()

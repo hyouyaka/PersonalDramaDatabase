@@ -43,6 +43,7 @@ from platform_sync import (
     build_missevan_main_cv_entries,
     build_missevan_cv_entries,
     checked_missevan_info,
+    fetch_missevan_fallback_view_count,
     finalize_series_titles,
     first_main_episode_sound_id,
     infer_type_from_labels,
@@ -56,6 +57,7 @@ from platform_sync import (
     iter_missevan_nodes,
     load_cache,
     load_json,
+    missevan_view_count,
     missevan_main_cv_entries,
     missevan_has_unknown_main_cv,
     manbo_has_unknown_main_cv,
@@ -1163,6 +1165,7 @@ def refresh_missevan(
     unknown_catalogs: set[int] = set()
     missing_catalog = 0
     processed = 0
+    count_entries_updated = 0
     skipped = 0
     archived = 0
     failed = 0
@@ -1204,7 +1207,34 @@ def refresh_missevan(
     def request_one(context: tuple[int, str, str, dict, str, bool], request_number: int) -> dict:
         _idx, _series_title, _season_key, _node, drama_id, _manual_unknown_main_cv = context
         print(f"[猫耳] 正在刷新 ID={drama_id}，请求 {request_number}/4")
-        return requester.request_json(f"https://www.missevan.com/dramaapi/getdrama?drama_id={drama_id}")
+        payload = requester.request_json(f"https://www.missevan.com/dramaapi/getdrama?drama_id={drama_id}")
+        checked_missevan_info(payload, drama_id)
+        return payload
+
+    def save_count(drama_id: str, count: int, name: str) -> None:
+        nonlocal count_entries_updated
+        cache["counts"][drama_id] = {"name": name, "view_count": count, "fetched_at": utc_now()}
+        count_entries_updated += 1
+
+    def recover_count(context: tuple[int, str, str, dict, str, bool], reason: str) -> bool:
+        _idx, series_title, _season_key, node, drama_id, _manual_unknown_main_cv = context
+        if not update_counts:
+            print(f"[猫耳] 通过 dramaId 查询剧集失败 ID={drama_id} title={series_title} reason={reason}")
+            return False
+        count = fetch_missevan_fallback_view_count(requester, drama_id, node, reason=reason)
+        if count is None:
+            return False
+        previous = cache["counts"].get(drama_id) or {}
+        save_count(drama_id, count, normalize(previous.get("name") or node.get("title") or series_title))
+        return True
+
+    def on_request_error(context: tuple[int, str, str, dict, str, bool], exc: Exception) -> bool:
+        nonlocal failed
+        if "HTTP_418" in str(exc):
+            return False
+        if not recover_count(context, str(exc)):
+            failed += 1
+        return True
 
     def on_archive(context: tuple[int, str, str, dict, str, bool], reason: str) -> None:
         nonlocal archived, failed
@@ -1220,14 +1250,9 @@ def refresh_missevan(
             archived += 1
             message = "403归档"
         else:
-            previous = (cache.get("counts") or {}).get(drama_id) or {}
-            cache.setdefault("counts", {})[drama_id] = {
-                "name": normalize(previous.get("name")) or normalize(node.get("title") or series_title),
-                "view_count": None,
-                "fetched_at": utc_now(),
-            }
-            failed += 1
-            message = "4次HTTP 403，统计失败并记录null"
+            if not recover_count(context, f"连续4次 {reason}"):
+                failed += 1
+            return
         save_missevan_store(MISSEVAN_INFO_PATH, store)
         if update_counts:
             save_cache(MISSEVAN_COUNTS_PATH, cache)
@@ -1237,7 +1262,7 @@ def refresh_missevan(
         context: tuple[int, str, str, dict, str, bool],
         drama_payload: dict,
     ) -> None:
-        nonlocal missing_catalog, processed
+        nonlocal missing_catalog, processed, failed
         idx, series_title, season_key, node, drama_id, manual_unknown_main_cv = context
 
         info = checked_missevan_info(drama_payload, drama_id)
@@ -1392,11 +1417,11 @@ def refresh_missevan(
             unknown_catalogs.add(int(catalog))
 
         if update_counts:
-            cache["counts"][drama_id] = {
-                "name": normalize(drama.get("name") or updated_node.get("title") or series_title),
-                "view_count": None if drama.get("view_count") is None else int(drama["view_count"]),
-                "fetched_at": utc_now(),
-            }
+            count = missevan_view_count(drama)
+            if count is not None:
+                save_count(drama_id, count, normalize(drama.get("name") or updated_node.get("title") or series_title))
+            elif not recover_count(context, "getdrama 未返回有效播放量"):
+                failed += 1
         store[str(drama_id)] = updated_node
         processed += 1
         if processed % 10 == 0 or idx == len(pending_nodes):
@@ -1412,6 +1437,7 @@ def refresh_missevan(
             request_one=request_one,
             on_success=process_success,
             on_archive=on_archive,
+            on_request_error=on_request_error,
             retry_delays=ARCHIVE_RETRY_DELAYS,
         )
     except Exception as exc:
@@ -1429,7 +1455,7 @@ def refresh_missevan(
         save_cache(MISSEVAN_COUNTS_PATH, cache)
     return {
         "processed": processed,
-        "count_entries_updated": processed if update_counts else 0,
+        "count_entries_updated": count_entries_updated,
         "skipped": skipped,
         "unknown_catalogs": sorted(unknown_catalogs),
         "missing_catalog": missing_catalog,

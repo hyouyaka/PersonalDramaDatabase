@@ -14,7 +14,7 @@ class Missevan403FallbackTests(unittest.TestCase):
         exc.response = Mock(status_code=status)
         return exc
 
-    def test_four_403s_keep_metadata_and_record_null_watchcount(self) -> None:
+    def test_four_403s_keep_metadata_and_cached_watchcount(self) -> None:
         store = {"100": {"dramaId": 100, "title": "伪风控剧"}}
         archive = {"version": 1, "platform": "missevan", "records": {}}
         cache = {
@@ -43,11 +43,39 @@ class Missevan403FallbackTests(unittest.TestCase):
         self.assertEqual(requester.request_json.call_count, 4)
         self.assertEqual(stats["failed"], 1)
         self.assertEqual(stats["archived"], 0)
-        self.assertIsNone(cache["counts"]["100"]["view_count"])
+        self.assertEqual(cache["counts"]["100"]["view_count"], 123)
         self.assertEqual(cache["counts"]["100"]["name"], "旧名称")
         self.assertIn("100", store)
         archive_node.assert_not_called()
         remove_node.assert_not_called()
+
+    def test_dramaid_error_recovers_only_the_playback_count(self) -> None:
+        node = {"dramaId": 100, "title": "活跃作品", "soundIds": ["101"]}
+        store = {"100": node.copy()}
+        cache = {"_meta": {}, "counts": {}}
+        requester = Mock(request_count=2, last_backoff_seconds=0)
+        requester.request_json.side_effect = [
+            self.http_error(404),
+            {"info": {"drama": {"id": 100, "name": "备用接口名称", "view_count": "500"}}},
+        ]
+        with (
+            patch.object(refresh_platform_metadata, "load_json", return_value=store),
+            patch.object(platform_sync, "load_json", return_value=[100]),
+            patch.object(refresh_platform_metadata, "load_cache", return_value=cache),
+            patch.object(refresh_platform_metadata, "MissevanRequester", return_value=requester),
+            patch.object(refresh_platform_metadata, "save_missevan_store"),
+            patch.object(refresh_platform_metadata, "save_cache"),
+            patch("builtins.print"),
+        ):
+            stats = refresh_platform_metadata.refresh_missevan()
+
+        self.assertEqual(stats["processed"], 0)
+        self.assertEqual(stats["count_entries_updated"], 1)
+        self.assertEqual(stats["failed"], 0)
+        self.assertEqual(store, {"100": node})
+        self.assertEqual(cache["counts"]["100"]["name"], "活跃作品")
+        self.assertEqual(cache["counts"]["100"]["view_count"], 500)
+        requester.request_json.assert_called_with("https://www.missevan.com/dramaapi/getdramabysound?sound_id=101")
 
     def test_later_drama_gets_first_request_before_prior_drama_retry(self) -> None:
         store = {
@@ -154,7 +182,7 @@ class MissevanIdentityAndMainCvTests(unittest.TestCase):
         return [{"cv_info": {"id": cv_id, "name": name}, "character": role, "main": main}
                 for cv_id, name, role, main in rows]
 
-    def refresh(self, store, payloads, *, raises=False, intro_rows=None):
+    def refresh(self, store, payloads, *, raises=False, failed=False, intro_rows=None):
         drama_id = next(iter(store))
         cache = {"_meta": {}, "counts": {drama_id: {"name": "原记录", "view_count": 123}}}
         requester = Mock(request_count=len(payloads), last_backoff_seconds=0)
@@ -181,7 +209,9 @@ class MissevanIdentityAndMainCvTests(unittest.TestCase):
                     refresh_platform_metadata.refresh_missevan(target_drama_ids={drama_id})
             else:
                 stats = refresh_platform_metadata.refresh_missevan(target_drama_ids={drama_id})
-                self.assertEqual(stats["processed"], 1)
+                self.assertEqual(stats["processed"], 0 if failed else 1)
+                if failed:
+                    self.assertEqual(stats["failed"], 1)
         archive.assert_not_called()
         return requester, cache, save_store, intro
 
@@ -256,7 +286,7 @@ class MissevanIdentityAndMainCvTests(unittest.TestCase):
                         payloads[stage]["info"]["drama"].pop("id")
                     else:
                         payloads[stage]["info"]["drama"]["id"] = returned_id
-                    requester, cache, saved, intro = self.refresh(store, payloads, raises=True)
+                    requester, cache, saved, intro = self.refresh(store, payloads, raises=stage > 0, failed=stage == 0)
                     self.assertEqual(store, original)
                     self.assertEqual(cache["counts"]["100"], {"name": "原记录", "view_count": 123})
                     self.assertEqual(saved.call_args.args[1], original)

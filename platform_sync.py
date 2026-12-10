@@ -7,6 +7,7 @@ import random
 import re
 import time
 import unicodedata
+import uuid
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -351,7 +352,19 @@ def load_cache(path: Path) -> dict:
     return data
 
 
-def save_cache(path: Path, cache: dict) -> None:
+def pending_watchcount_dir(path: Path) -> Path:
+    return path.with_suffix(".pending")
+
+
+def save_cache(path: Path, cache: dict, *, pending_observations: dict[str, dict] | None = None) -> None:
+    if pending_observations:
+        directory = pending_watchcount_dir(path)
+        directory.mkdir(exist_ok=True)
+        destination = directory / f"{uuid.uuid4().hex}.json"
+        temporary = destination.with_suffix(".tmp")
+        save_json(temporary, pending_observations)
+        temporary.replace(destination)
+        pending_observations.clear()
     cache.setdefault("_meta", {})
     cache["_meta"]["updated_at"] = utc_now()
     save_json(path, cache)
@@ -662,6 +675,54 @@ def checked_missevan_info(payload: object, drama_id: str, *, sound_id: str = "")
             f"returned dramaId={returned_id or '<missing>'} ({source})"
         )
     return info
+
+
+def missevan_view_count(drama: dict) -> int | None:
+    value = normalize(drama.get("view_count"))
+    return int(value) if is_numeric_drama_id(value) else None
+
+
+def iter_missevan_fallback_infos(
+    requester: MissevanRequester, drama_id: str, node: dict, *, reason: str,
+) -> Iterable[dict]:
+    title = normalize(node.get("title"))
+    print(f"[猫耳] 通过 dramaId 查询播放量失败 ID={drama_id} title={title} reason={reason}")
+    sound_ids = node.get("soundIds")
+    if not isinstance(sound_ids, list) or not sound_ids:
+        return
+    eligible_ids = load_json(MISSEVAN_INFO_PATH.with_name("missevan-watchcount-fallback-ids.json"), [])
+    if not is_numeric_drama_id(drama_id) or int(drama_id) not in eligible_ids:
+        return
+    for value in sound_ids[:3]:
+        sound_id = normalize(value)
+        if not is_numeric_drama_id(sound_id):
+            continue
+        try:
+            payload = requester.request_json(
+                f"https://www.missevan.com/dramaapi/getdramabysound?sound_id={sound_id}"
+            )
+            info = checked_missevan_info(payload, drama_id, sound_id=sound_id)
+            count = missevan_view_count(info["drama"])
+        except (requests.RequestException, RuntimeError, ValueError) as exc:
+            if "HTTP_418" in str(exc):
+                raise
+            print(f"[猫耳] soundId 查询播放量失败 ID={drama_id} soundId={sound_id} error={exc}")
+            continue
+        if count is not None:
+            print(f"[猫耳] soundId 查询播放量成功 ID={drama_id} soundId={sound_id} view_count={count}")
+        else:
+            print(f"[猫耳] soundId 未返回有效播放量 ID={drama_id} soundId={sound_id}")
+        yield info
+
+
+def fetch_missevan_fallback_view_count(
+    requester: MissevanRequester, drama_id: str, node: dict, *, reason: str,
+) -> int | None:
+    for info in iter_missevan_fallback_infos(requester, drama_id, node, reason=reason):
+        count = missevan_view_count(info["drama"])
+        if count is not None:
+            return count
+    return None
 
 
 def first_sound_id(info: dict) -> str:

@@ -451,6 +451,8 @@ def build_normal_trend_v2(payload: dict, platform: str, *, retention_dates: int 
                 "metrics": metrics,
                 "ranks": ranks if raw_sample.get("ranks") is not None else None,
             }
+            if raw_sample.get("danmaku_uid_unavailable") is True and metrics.get("danmaku_uid_count") is None:
+                samples[str(date)]["danmaku_uid_unavailable"] = True
         if not samples:
             continue
         drama_id = str(raw_entry.get("id") or raw_id)
@@ -572,9 +574,15 @@ def _merge_latest_entity_samples(
                     if isinstance(previous.get("metrics"), dict) or isinstance(sample.get("metrics"), dict):
                         merged_metrics = {**previous_metrics, **incoming_metrics}
                         for metric, value in incoming_metrics.items():
+                            if metric == "PaidEpisodesCount" and incoming_metrics.get("view_count") is not None:
+                                continue
+                            if metric == "danmaku_uid_count" and sample.get("danmaku_uid_unavailable") is True:
+                                continue
                             if value is None and previous_metrics.get(metric) is not None:
                                 merged_metrics[metric] = previous_metrics[metric]
                         merged_sample["metrics"] = merged_metrics
+                        if merged_metrics.get("danmaku_uid_count") is not None:
+                            merged_sample.pop("danmaku_uid_unavailable", None)
                     for metric in ("view_count", "position", "fetched_at"):
                         if sample.get(metric) is None and previous.get(metric) is not None:
                             merged_sample[metric] = previous[metric]

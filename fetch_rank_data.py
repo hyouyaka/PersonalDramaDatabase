@@ -10,8 +10,10 @@ import threading
 import time
 import uuid
 import xml.etree.ElementTree as ET
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
+from functools import cache
 from pathlib import Path
 from xml.parsers import expat
 
@@ -26,6 +28,7 @@ from platform_sync import (
     MISSEVAN_HEADERS,
     MISSEVAN_CATALOG_NAME_BY_ID,
     MissevanRequester,
+    fetch_missevan_fallback_view_count,
     load_json,
     manbo_main_cv_display_names,
     is_numeric_drama_id,
@@ -35,6 +38,7 @@ from platform_sync import (
     is_rank_excluded_drama,
     is_target_catalog,
     missevan_main_cv_entries,
+    missevan_view_count,
     normalize,
     request_manbo_json,
     save_json as _save_json,
@@ -209,6 +213,9 @@ def load_418_checkpoint(
             section = progress.get(platform)
             if not isinstance(section, dict) or any(not isinstance(section.get(key), list) for key in keys):
                 raise ValueError(f"invalid {platform} checkpoint progress")
+        retry_ids = progress["missevan"].get("danmaku_retry_ids", [])
+        if not isinstance(retry_ids, list) or any(not isinstance(drama_id, str) for drama_id in retry_ids):
+            raise ValueError("invalid missevan checkpoint danmaku retry progress")
         if invocation.get("platforms") != list(expected_platforms) or bool(invocation.get("skip_danmaku")) != bool(skip_danmaku):
             print("  [checkpoint] incompatible invocation; discarding saved 418 progress")
             discard_418_checkpoint(path)
@@ -504,6 +511,7 @@ def upload_full_ranks(store: dict) -> None:
         for entry in dramas.values():
             if isinstance(entry, dict):
                 entry.pop("_metric_fetched_at", None)
+                entry.pop("_danmaku_uid_unavailable_at", None)
     payload = json.dumps(public_store, ensure_ascii=False)
     publish_rank_string("ranks:latest", public_store, scope="normal", upstash=upstash_request)
     print(f"[ok] uploaded merged ranks to Upstash ({len(payload)} bytes)")
@@ -692,6 +700,10 @@ def _build_metric_payload(store: dict, platform: str, history_date: str, generat
             captured_at = fetched_at.get(field)
             captured_this_run = was_fetched_for_snapshot(store, captured_at, history_date, generated_at)
             metric_entry[field] = entry.get(field) if captured_this_run else None
+        if entry.get("danmaku_uid_count") is None and was_fetched_for_snapshot(
+            store, entry.get("_danmaku_uid_unavailable_at"), history_date, generated_at
+        ):
+            metric_entry["danmaku_uid_unavailable"] = True
         dramas[str(drama_id)] = metric_entry
     return {
         "version": 1,
@@ -719,6 +731,8 @@ def mark_metric_fetched(entry: dict, field: str, *, fetched_at: str | None = Non
     """Remember when this metric was actually fetched, including across 418 checkpoints."""
     if field not in TREND_METRIC_FIELDS:
         raise ValueError(f"Unsupported trend metric: {field}")
+    if field == "danmaku_uid_count":
+        entry.pop("_danmaku_uid_unavailable_at", None)
     markers = entry.setdefault("_metric_fetched_at", {})
     if not isinstance(markers, dict):
         markers = {}
@@ -733,6 +747,23 @@ def assign_fetched_metric(entry: dict, field: str, value: object) -> None:
         return
     entry[field] = value
     mark_metric_fetched(entry, field)
+
+
+def record_unknown_paid_episode_count(entry: dict) -> None:
+    entry["PaidEpisodesCount"] = None
+    markers = entry.get("_metric_fetched_at")
+    if isinstance(markers, dict):
+        markers.pop("PaidEpisodesCount", None)
+
+
+def record_unavailable_danmaku_count(entry: dict, *, keep_not_required: bool = True) -> None:
+    if keep_not_required and is_missevan_danmaku_not_required(entry.get("danmaku_uid_count")):
+        return
+    entry["danmaku_uid_count"] = None
+    entry["_danmaku_uid_unavailable_at"] = now_iso()
+    markers = entry.get("_metric_fetched_at")
+    if isinstance(markers, dict):
+        markers.pop("danmaku_uid_count", None)
 
 TREND_DRAMA_FIELDS = (
     "cover",
@@ -895,7 +926,8 @@ def build_rank_trend_payload(
             drama_id_text = str(drama_id)
             metric_values = _trend_metrics_from_entry(metric_entry)
             has_rank_record = rank_sample_captured and bool(rank_badges.get(drama_id_text))
-            has_collected_metric = any(value is not None for value in metric_values.values())
+            danmaku_unavailable = metric_entry.get("danmaku_uid_unavailable") is True
+            has_collected_metric = danmaku_unavailable or any(value is not None for value in metric_values.values())
             if not has_rank_record and not has_collected_metric:
                 continue
             entry = dramas.get(
@@ -914,6 +946,7 @@ def build_rank_trend_payload(
                 "generated_at": sample_generated_at,
                 "metrics": metric_values,
                 "ranks": rank_badges.get(drama_id_text, []) if rank_sample_captured else None,
+                **({"danmaku_uid_unavailable": True} if danmaku_unavailable else {}),
             }
             dramas[drama_id_text] = entry
 
@@ -1579,13 +1612,27 @@ def fetch_missevan_drama_details(
     skip_danmaku: bool,
     danmaku_ids: set[str] | None = None,
     pending_ids: set[str] | None = None,
+    danmaku_retry_ids: set[str] | None = None,
 ) -> None:
     """Fetch detailed info for each Missevan drama ID."""
     dramas = store["missevan"].setdefault("dramas", {})
-    total = len(drama_ids)
-    failed_danmaku_ids: set[str] = set()
+    failed_danmaku_ids = danmaku_retry_ids if danmaku_retry_ids is not None else set()
+    detail_ids = drama_ids - failed_danmaku_ids
+    total = len(detail_ids)
     rejected_ids: set[str] = set()
-    for idx, drama_id in enumerate(sorted(drama_ids), 1):
+
+    @cache
+    def active_library() -> dict:
+        payload = _load_upstash_json("missevan:info:v2")
+        return payload if isinstance(payload, dict) else {}
+
+    def fallback_view_count(drama_id: str, reason: str) -> int | None:
+        node = active_library().get(drama_id)
+        if not isinstance(node, dict):
+            return None
+        return fetch_missevan_fallback_view_count(requester, drama_id, node, reason=reason)
+
+    for idx, drama_id in enumerate(sorted(detail_ids), 1):
         print(f"  [missevan] ({idx}/{total}) drama {drama_id} ...")
         entry: dict = dramas.get(str(drama_id), {})
         should_skip_dm = skip_danmaku or (danmaku_ids is not None and str(drama_id) not in danmaku_ids)
@@ -1596,6 +1643,7 @@ def fetch_missevan_drama_details(
                 entry,
                 skip_danmaku=should_skip_dm,
                 clear_danmaku_on_skip=skip_danmaku,
+                fallback_view_count=fallback_view_count,
             )
         except RejectedDramaRecord as exc:
             if is_excluded_drama("missevan", drama_id) and not is_rank_excluded_drama("missevan", drama_id):
@@ -1612,13 +1660,13 @@ def fetch_missevan_drama_details(
             save_json(RANKS_PATH, store)
             continue
         except RuntimeError as exc:
+            if isinstance(exc, DanmakuRefreshError):
+                failed_danmaku_ids.add(str(drama_id))
             if "HTTP_418" in str(exc):
                 print(f"  [missevan] FATAL: rate limited (418). Saving progress and stopping.")
                 dramas[str(drama_id)] = entry
                 save_json(RANKS_PATH, store)
                 raise
-            if isinstance(exc, DanmakuRefreshError):
-                failed_danmaku_ids.add(str(drama_id))
             print(f"  [missevan] ERROR on {drama_id}: {exc}")
         except Exception as exc:
             print(f"  [missevan] ERROR on {drama_id}: {exc}")
@@ -1631,13 +1679,9 @@ def fetch_missevan_drama_details(
     def retry_one_danmaku(drama_id: str) -> None:
         entry = dramas.get(str(drama_id), {})
         try:
-            _fetch_one_missevan(
-                requester,
-                str(drama_id),
-                entry,
-                skip_danmaku=False,
-                clear_danmaku_on_skip=False,
-            )
+            _refresh_missevan_danmaku(requester, drama_id, entry, daily_retry=True)
+            entry["fetched_at"] = now_iso()
+            failed_danmaku_ids.discard(drama_id)
             if pending_ids is not None:
                 pending_ids.discard(str(drama_id))
         finally:
@@ -1646,7 +1690,7 @@ def fetch_missevan_drama_details(
 
     def mark_danmaku_failed(drama_id: str) -> None:
         entry = dramas.get(str(drama_id), {})
-        entry["danmaku_uid_count"] = None
+        record_unavailable_danmaku_count(entry, keep_not_required=False)
         dramas[str(drama_id)] = entry
         save_json(RANKS_PATH, store)
 
@@ -1659,6 +1703,12 @@ def fetch_missevan_drama_details(
     remove_drama_ids_from_rank_items(store, "missevan", rejected_ids)
 
 
+def _check_missevan_rank_catalog(drama_id: str, catalog: object) -> None:
+    rank_only = is_excluded_drama("missevan", drama_id) and not is_rank_excluded_drama("missevan", drama_id)
+    if not is_target_catalog("missevan", catalog) and not rank_only:
+        raise RejectedDramaRecord(f"non-target catalog={catalog}")
+
+
 def _fetch_one_missevan(
     requester: MissevanRequester,
     drama_id: str,
@@ -1666,27 +1716,53 @@ def _fetch_one_missevan(
     *,
     skip_danmaku: bool,
     clear_danmaku_on_skip: bool,
+    fallback_view_count: Callable[[str, str], int | None] | None = None,
 ) -> None:
     # Basic drama info
     url = f"https://www.missevan.com/dramaapi/getdrama?drama_id={drama_id}"
-    data = requester.request_json(url)
-    info = data.get("info") or {}
-    drama = info.get("drama") or {}
-    title = normalize(drama.get("name"))
-    catalog = drama.get("catalog")
-    if not title:
-        raise RejectedDramaRecord("empty title")
-    rank_only = is_excluded_drama("missevan", drama_id) and not is_rank_excluded_drama("missevan", drama_id)
-    if not is_target_catalog("missevan", catalog) and not rank_only:
-        raise RejectedDramaRecord(f"non-target catalog={catalog}")
-    episodes_section = info.get("episodes") or {}
-    episodes = episodes_section.get("episode") or []
-    if isinstance(episodes_section.get("episode"), list):
-        assign_fetched_metric(entry, "PaidEpisodesCount", len(_missevan_paid_sound_ids(episodes)))
+    try:
+        data = requester.request_json(url)
+        info = data.get("info") if isinstance(data, dict) else None
+        drama = info.get("drama") if isinstance(info, dict) else None
+        if not isinstance(drama, dict):
+            raise RuntimeError("missing drama detail")
+        title = normalize(drama.get("name"))
+        if not title:
+            raise RejectedDramaRecord("empty title")
+    except (requests.RequestException, RuntimeError, ValueError) as exc:
+        if fallback_view_count is None or "HTTP_418" in str(exc):
+            raise
+        count = fallback_view_count(drama_id, str(exc))
+        if count is None:
+            raise
+        assign_fetched_metric(entry, "view_count", count)
+        record_unknown_paid_episode_count(entry)
+        if not skip_danmaku:
+            record_unavailable_danmaku_count(entry, keep_not_required=False)
+        elif clear_danmaku_on_skip:
+            entry["danmaku_uid_count"] = None
+        else:
+            entry.setdefault("danmaku_uid_count", None)
+        return
+    _check_missevan_rank_catalog(drama_id, drama.get("catalog"))
+    episodes_section = info.get("episodes")
+    episode_rows = episodes_section.get("episode") if isinstance(episodes_section, dict) else None
+    if not isinstance(episode_rows, list):
+        episode_rows = None
+    count = missevan_view_count(drama)
+    if count is None and fallback_view_count is not None:
+        fallback_count = fallback_view_count(drama_id, "getdrama 未返回有效播放量")
+    else:
+        fallback_count = None
+    paid_count = _missevan_paid_episode_count(episode_rows) if episode_rows is not None else None
+    if paid_count is not None:
+        assign_fetched_metric(entry, "PaidEpisodesCount", paid_count)
+    elif count is not None or fallback_view_count is not None or episode_rows is not None:
+        record_unknown_paid_episode_count(entry)
 
     entry["name"] = title
     entry["cover"] = drama.get("cover", entry.get("cover", ""))
-    assign_fetched_metric(entry, "view_count", drama.get("view_count"))
+    assign_fetched_metric(entry, "view_count", count if fallback_count is None else fallback_count)
 
     # Reward detail
     try:
@@ -1717,10 +1793,13 @@ def _fetch_one_missevan(
         entry.setdefault("reward_total", 0)
 
     # updated_at + subscription_num via getdramabysound
-    sound_ids = [str(ep.get("sound_id")) for ep in episodes if ep.get("sound_id")]
-    if sound_ids:
+    sound_ids = (
+        _missevan_sound_id(ep.get("sound_id")) for ep in episode_rows or [] if isinstance(ep, dict)
+    )
+    first_sound_id = next((sound_id for sound_id in sound_ids if sound_id), "")
+    if first_sound_id:
         try:
-            sound_url = f"https://www.missevan.com/dramaapi/getdramabysound?sound_id={sound_ids[0]}"
+            sound_url = f"https://www.missevan.com/dramaapi/getdramabysound?sound_id={first_sound_id}"
             sound_data = requester.request_json(sound_url)
             sound_drama = (sound_data.get("info") or {}).get("drama") or {}
             assign_fetched_metric(entry, "subscription_num", sound_drama.get("subscription_num"))
@@ -1745,29 +1824,75 @@ def _fetch_one_missevan(
             entry["danmaku_uid_count"] = None
         else:
             entry.setdefault("danmaku_uid_count", None)
+    elif paid_count is None:
+        record_unavailable_danmaku_count(entry, keep_not_required=False)
     else:
-        _fetch_missevan_danmaku(requester, episodes_section.get("episode"), entry, drama_id=drama_id)
+        _fetch_missevan_danmaku(requester, episode_rows, entry, drama_id=drama_id, preserve_paid_timestamp=True)
 
     entry["fetched_at"] = now_iso()
 
 
-def _missevan_paid_sound_ids(episodes: list[dict]) -> list[str]:
-    paid_sounds: list[str] = []
-    for ep in episodes:
-        if ep.get("need_pay") in (True, 1, "1") or int(ep.get("price") or 0) > 0:
-            sid = ep.get("sound_id")
-            if sid:
-                paid_sounds.append(str(sid))
+def _missevan_episode_payment_status(episode: dict) -> bool | None:
+    raw_price = episode.get("price")
+    if raw_price in (None, ""):
+        price = 0
+    elif type(raw_price) in (int, float) and 0 <= raw_price < float("inf"):
+        price = raw_price
+    elif isinstance(raw_price, str) and is_numeric_drama_id(raw_price):
+        price = int(raw_price)
+    else:
+        return None
+    need_pay = episode.get("need_pay")
+    if need_pay in (1, "1") or price > 0:
+        return True
+    if need_pay in (0, "0"):
+        return False
+    return None
 
+
+def _missevan_sound_id(value: object) -> str:
+    if type(value) not in (int, str) or not is_numeric_drama_id(value):
+        return ""
+    return str(value).strip().lstrip("0")
+
+
+def _missevan_paid_sound_ids(episodes: object) -> list[str] | None:
+    if not isinstance(episodes, list):
+        return None
+    paid_sounds: list[str] = []
+    for episode in episodes:
+        if not isinstance(episode, dict):
+            return None
+        sound_id = _missevan_sound_id(episode.get("sound_id"))
+        if not sound_id:
+            return None
+        is_paid = _missevan_episode_payment_status(episode)
+        if is_paid is None:
+            return None
+        if is_paid:
+            paid_sounds.append(sound_id)
     return list(dict.fromkeys(paid_sounds))
 
 
+def _missevan_paid_episode_count(episodes: list) -> int | None:
+    paid_sounds = _missevan_paid_sound_ids(episodes)
+    return None if paid_sounds is None else len(paid_sounds)
+
+
 def _fetch_missevan_danmaku(requester: MissevanRequester, episodes: list[dict] | None, entry: dict,
-                           *, drama_id: str = "") -> None:
+                           *, drama_id: str = "", preserve_paid_timestamp: bool = False) -> None:
     """Fetch danmaku for paid episodes and count unique UIDs."""
-    paid_sounds = _missevan_paid_sound_ids(episodes or [])
-    if isinstance(episodes, list):
-        assign_fetched_metric(entry, "PaidEpisodesCount", len(paid_sounds))
+    paid_sounds = _missevan_paid_sound_ids(episodes)
+    if paid_sounds is None:
+        if entry.get("PaidEpisodesCount") is None:
+            record_unknown_paid_episode_count(entry)
+        record_unavailable_danmaku_count(entry)
+        raise DanmakuRefreshError(f"Missevan drama {drama_id}: missing episode list or unknown episode payment status")
+    paid_count = len(paid_sounds)
+    markers = entry.get("_metric_fetched_at")
+    confirmed_count = isinstance(markers, dict) and markers.get("PaidEpisodesCount")
+    if not preserve_paid_timestamp or not confirmed_count or entry.get("PaidEpisodesCount") != paid_count:
+        assign_fetched_metric(entry, "PaidEpisodesCount", paid_count)
     if not paid_sounds:
         entry["danmaku_uid_count"] = 0
         mark_metric_fetched(entry, "danmaku_uid_count")
@@ -1777,7 +1902,7 @@ def _fetch_missevan_danmaku(requester: MissevanRequester, episodes: list[dict] |
     uid_set: set[str] = set()
     failed_sounds: list[str] = []
     success_sounds = 0
-    titles = {str(ep.get("sound_id")): ep.get("name") or ep.get("soundstr") or "" for ep in episodes or []}
+    titles = {_missevan_sound_id(ep.get("sound_id")): ep.get("name") or ep.get("soundstr") or "" for ep in episodes or []}
     for sound_id in paid_sounds:
         fetched_count = None
         complete = False
@@ -1795,7 +1920,7 @@ def _fetch_missevan_danmaku(requester: MissevanRequester, episodes: list[dict] |
             response = getattr(exc, "response", None)
             status_code = getattr(response, "status_code", None)
             if status_code == 418:
-                raise RuntimeError(f"HTTP_418 while fetching Missevan danmaku sound {sound_id}") from exc
+                raise DanmakuRefreshError(f"HTTP_418 while fetching Missevan danmaku sound {sound_id}") from exc
             print(f"    [danmaku] WARN: failed for sound {sound_id}: {exc}")
             failed_sounds.append(sound_id)
         except Exception as exc:
@@ -1954,7 +2079,7 @@ def fetch_manbo_drama_details(
 
     def mark_danmaku_failed(drama_id: str) -> None:
         entry = dramas.get(str(drama_id), {})
-        entry["danmaku_uid_count"] = None
+        record_unavailable_danmaku_count(entry)
         entry.pop("danmaku_paid_episode_count", None)
         dramas[str(drama_id)] = entry
         save_json(RANKS_PATH, store)
@@ -1983,13 +2108,11 @@ def _fetch_one_manbo(drama_id: str, entry: dict) -> None:
     if not is_target_catalog("manbo", catalog) and not rank_only:
         raise RejectedDramaRecord(f"non-target catalog={catalog}")
 
-    if manbo_set_list_is_known(body):
-        paid_ids = {
-            _extract_manbo_set_id(episode)
-            for episode in _extract_manbo_set_list(body)
-            if _extract_manbo_set_id(episode) and is_paid_manbo_episode(episode)
-        }
-        assign_fetched_metric(entry, "PaidEpisodesCount", len(paid_ids))
+    paid_sets = _manbo_paid_sets_by_id(body)
+    if paid_sets is not None:
+        assign_fetched_metric(entry, "PaidEpisodesCount", len(paid_sets))
+    elif body.get("watchCount") is not None:
+        record_unknown_paid_episode_count(entry)
 
     entry["name"] = title
     entry["cover"] = body.get("coverPic") or body.get("largePic") or body.get("cover", entry.get("cover", ""))
@@ -2020,14 +2143,26 @@ def _fetch_one_manbo(drama_id: str, entry: dict) -> None:
     entry["fetched_at"] = now_iso()
 
 
-def is_paid_manbo_episode(episode: dict) -> bool:
-    """Return True when a Manbo episode/set requires payment or membership."""
-    return (
-        safe_int(episode.get("payType") or episode.get("setPayType")) == 1
-        or safe_int(episode.get("vipFree")) == 1
-        or safe_int(episode.get("price")) > 0
-        or safe_int(episode.get("memberPrice") or episode.get("member_price")) > 0
-    )
+def _manbo_episode_payment_status(episode: dict) -> bool | None:
+    known_statuses: list[bool] = []
+    for field in ("payType", "setPayType", "vipFree"):
+        value = episode.get(field)
+        if value in (None, ""):
+            continue
+        if type(value) not in (bool, int, str) or value not in (0, 1, "0", "1"):
+            return None
+        known_statuses.append(value in (1, "1"))
+    for field in ("price", "memberPrice", "member_price"):
+        value = episode.get(field)
+        if value in (None, ""):
+            continue
+        if is_numeric_drama_id(value):
+            known_statuses.append(int(value) > 0)
+        elif type(value) is float and 0 <= value < float("inf"):
+            known_statuses.append(value > 0)
+        else:
+            return None
+    return any(known_statuses) if known_statuses else None
 
 
 def _extract_manbo_set_id(episode: dict) -> str | None:
@@ -2041,17 +2176,33 @@ def _extract_manbo_set_id(episode: dict) -> str | None:
         "id",
     ):
         value = episode.get(key)
-        if value not in (None, ""):
-            return str(value)
+        if type(value) in (str, int) and str(value).strip():
+            return str(value).strip()
     return None
 
 
-def _extract_manbo_set_list(payload: dict) -> list[dict]:
+def _extract_manbo_set_list(payload: dict) -> list[object]:
     for key in MANBO_SET_LIST_FIELDS:
         value = payload.get(key)
         if isinstance(value, list):
-            return [item for item in value if isinstance(item, dict)]
+            return value
     return []
+
+
+def _manbo_paid_sets_by_id(payload: dict) -> dict[str, dict] | None:
+    if not manbo_set_list_is_known(payload):
+        return None
+    paid_sets: dict[str, dict] = {}
+    for episode in _extract_manbo_set_list(payload):
+        if not isinstance(episode, dict):
+            return None
+        set_id = _extract_manbo_set_id(episode)
+        is_paid = _manbo_episode_payment_status(episode)
+        if set_id is None or is_paid is None:
+            return None
+        if is_paid:
+            paid_sets[set_id] = episode
+    return paid_sets
 
 
 def fetch_manbo_paid_set_ids(
@@ -2083,15 +2234,14 @@ def fetch_manbo_paid_set_ids(
                 "invalid Manbo drama detail response: expected a supported set list field"
             )
             continue
-        episodes = _extract_manbo_set_list(payload)
-        paid_ids = []
-        for episode in episodes:
-            set_id = _extract_manbo_set_id(episode)
-            if set_id and is_paid_manbo_episode(episode):
-                paid_ids.append(set_id)
-                if episode_titles is not None:
-                    episode_titles[set_id] = str(episode.get("setTitle") or episode.get("setName") or episode.get("name") or "")
-        return list(dict.fromkeys(paid_ids))
+        paid_sets = _manbo_paid_sets_by_id(payload)
+        if paid_sets is None:
+            last_error = RuntimeError("invalid Manbo drama detail response: cannot classify all episodes by set ID and payment status")
+            continue
+        if episode_titles is not None:
+            for set_id, episode in paid_sets.items():
+                episode_titles[set_id] = str(episode.get("setTitle") or episode.get("setName") or episode.get("name") or "")
+        return list(paid_sets)
     if last_error is not None:
         raise last_error
     raise RuntimeError("Manbo drama detail unavailable: no supported set list")
@@ -2438,7 +2588,7 @@ def fetch_manbo_danmaku_details(
 
     def mark_danmaku_failed(drama_id: str) -> None:
         entry = manbo_dramas.get(str(drama_id), {})
-        entry["danmaku_uid_count"] = None
+        record_unavailable_danmaku_count(entry)
         entry.pop("danmaku_paid_episode_count", None)
         manbo_dramas[str(drama_id)] = entry
         save_json(RANKS_PATH, store)
@@ -3123,6 +3273,7 @@ def write_repaired_danmaku_layers(
                 sample.setdefault("ranks", [])
                 sample["generated_at"] = generated_at
                 sample_metrics["danmaku_uid_count"] = count
+                sample.pop("danmaku_uid_unavailable", None)
                 changed = True
 
     if not changed:
@@ -3138,15 +3289,29 @@ def write_repaired_danmaku_layers(
     print(f"[ok] repaired {platform} latest and trend atomically")
 
 
-def fetch_one_missevan_danmaku_count(drama_id: str, requester: MissevanRequester | None = None) -> tuple[str, int]:
-    active_requester = requester or MissevanRequester()
+def _refresh_missevan_danmaku(
+    requester: MissevanRequester, drama_id: str, entry: dict, *, daily_retry: bool = False,
+) -> None:
     url = f"https://www.missevan.com/dramaapi/getdrama?drama_id={drama_id}"
-    data = active_requester.request_json(url)
-    info = data.get("info") or {}
-    episodes = (info.get("episodes") or {}).get("episode")
+    data = requester.request_json(url)
+    info = data.get("info") if isinstance(data, dict) else None
+    if daily_retry:
+        drama = info.get("drama") if isinstance(info, dict) else None
+        if not isinstance(drama, dict) or not normalize(drama.get("name")):
+            raise DanmakuRefreshError(f"Missevan drama {drama_id}: missing drama detail or title")
+        returned_id = normalize(drama.get("id"))
+        if returned_id and returned_id != drama_id:
+            raise DanmakuRefreshError(f"Missevan drama {drama_id}: detail returned drama {returned_id}")
+        _check_missevan_rank_catalog(drama_id, drama.get("catalog"))
+    groups = info.get("episodes") if isinstance(info, dict) else None
+    episodes = groups.get("episode") if isinstance(groups, dict) else None
+    _fetch_missevan_danmaku(requester, episodes, entry, drama_id=drama_id, preserve_paid_timestamp=daily_retry)
+
+
+def fetch_one_missevan_danmaku_count(drama_id: str, requester: MissevanRequester | None = None) -> tuple[str, int]:
     entry: dict = {}
-    _fetch_missevan_danmaku(active_requester, episodes, entry, drama_id=drama_id)
-    return str(drama_id), safe_int(entry.get("danmaku_uid_count"))
+    _refresh_missevan_danmaku(requester or MissevanRequester(), drama_id, entry)
+    return str(drama_id), entry["danmaku_uid_count"]
 
 
 def _repair_one_danmaku(
@@ -3287,13 +3452,8 @@ def only_danmaku_mode(store: dict, *, force: bool, do_missevan: bool, do_manbo: 
         failed_danmaku_ids: set[str] = set()
         for idx, drama_id in enumerate(sorted(targets), 1):
             print(f"  [missevan] ({idx}/{len(targets)}) danmaku for drama {drama_id} ...")
-            # Need episodes list from getdrama
             try:
-                url = f"https://www.missevan.com/dramaapi/getdrama?drama_id={drama_id}"
-                data = requester.request_json(url)
-                info = data.get("info") or {}
-                episodes = (info.get("episodes") or {}).get("episode")
-                _fetch_missevan_danmaku(requester, episodes, missevan_dramas[drama_id], drama_id=drama_id)
+                _refresh_missevan_danmaku(requester, drama_id, missevan_dramas[drama_id])
                 missevan_dramas[drama_id]["fetched_at"] = now_iso()
             except RuntimeError as exc:
                 if "HTTP_418" in str(exc):
@@ -3308,12 +3468,9 @@ def only_danmaku_mode(store: dict, *, force: bool, do_missevan: bool, do_manbo: 
             save_json(RANKS_PATH, store)
 
         def retry_one_missevan_danmaku(drama_id: str) -> None:
-            url = f"https://www.missevan.com/dramaapi/getdrama?drama_id={drama_id}"
-            data = requester.request_json(url)
-            info = data.get("info") or {}
-            episodes = (info.get("episodes") or {}).get("episode")
-            _fetch_missevan_danmaku(requester, episodes, missevan_dramas[str(drama_id)], drama_id=drama_id)
-            missevan_dramas[str(drama_id)]["fetched_at"] = now_iso()
+            entry = missevan_dramas[str(drama_id)]
+            _refresh_missevan_danmaku(requester, drama_id, entry)
+            entry["fetched_at"] = now_iso()
             save_json(RANKS_PATH, store)
 
         def mark_missevan_danmaku_failed(drama_id: str) -> None:
@@ -3500,6 +3657,7 @@ def main() -> None:
     manbo_ids: set[str] = set()
     missevan_danmaku_ids: set[str] = set()
     missevan_deferred_danmaku_ids: set[str] = set()
+    missevan_danmaku_retry_ids: set[str] = set()
     manbo_danmaku_ids: set[str] = set()
 
     if resumed_from_checkpoint:
@@ -3513,6 +3671,21 @@ def main() -> None:
         manbo_pending = set(manbo_progress["pending_ids"])
         missevan_danmaku_ids = set(missevan_progress["danmaku_ids"])
         missevan_deferred_danmaku_ids = set(missevan_progress["deferred_danmaku_ids"])
+        retry_candidates = missevan_pending & missevan_danmaku_ids
+        if "danmaku_retry_ids" in missevan_progress:
+            missevan_danmaku_retry_ids = set(missevan_progress["danmaku_retry_ids"]) & retry_candidates
+        else:
+            # Older checkpoints did not record the stage. A paid count captured
+            # during this run shows that the detail response was already usable.
+            saved_dramas = store["missevan"]["dramas"]
+            checkpoint_at = checkpoint.get("updated_at", "")
+            for drama_id in retry_candidates:
+                entry = saved_dramas.get(drama_id) or {}
+                markers = entry.get("_metric_fetched_at")
+                if entry.get("PaidEpisodesCount") is not None and isinstance(markers, dict) and was_fetched_for_snapshot(
+                    store, markers.get("PaidEpisodesCount"), "", checkpoint_at,
+                ):
+                    missevan_danmaku_retry_ids.add(drama_id)
         manbo_danmaku_ids = set(manbo_progress["danmaku_ids"])
         missevan_to_update = set(missevan_pending)
         manbo_to_update = set(manbo_pending)
@@ -3521,6 +3694,7 @@ def main() -> None:
             missevan_pending,
             missevan_danmaku_ids,
             missevan_deferred_danmaku_ids,
+            missevan_danmaku_retry_ids,
             missevan_to_update,
         ):
             ids.difference_update(archived_missevan_ids)
@@ -3621,6 +3795,7 @@ def main() -> None:
                 "pending_ids": sorted(missevan_pending),
                 "danmaku_ids": sorted(missevan_danmaku_ids),
                 "deferred_danmaku_ids": sorted(missevan_deferred_danmaku_ids),
+                "danmaku_retry_ids": sorted(missevan_danmaku_retry_ids),
             },
             "manbo": {
                 "target_ids": sorted(manbo_targets),
@@ -3657,6 +3832,7 @@ def main() -> None:
             skip_danmaku=args.skip_danmaku,
             danmaku_ids=missevan_danmaku_ids,
             pending_ids=missevan_pending,
+            danmaku_retry_ids=missevan_danmaku_retry_ids,
         )
 
     def update_manbo_details() -> None:

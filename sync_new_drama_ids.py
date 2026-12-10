@@ -40,6 +40,7 @@ from platform_sync import (
     missevan_main_cv_entries,
     missevan_has_unknown_main_cv,
     normalize,
+    pending_watchcount_dir,
 )
 
 
@@ -554,11 +555,16 @@ def _decode_watchcount_history_entry(field: str, raw: object, *, key: str) -> di
         if number is None:
             raise RuntimeError(f"Refusing to use {key}[{field}]: invalid point value {point[1]!r}.")
         normalized_points[date_text] = number
-    ordered_dates = sorted(normalized_points)
-    return {
-        "name": name,
-        "points": [[date_text, normalized_points[date_text]] for date_text in ordered_dates],
-    }
+    raw_timestamps = payload.get("fetched_at_by_date", {})
+    if not isinstance(raw_timestamps, dict):
+        raise RuntimeError(f"Refusing to use {key}[{field}]: fetched_at_by_date must be an object.")
+    timestamps = {}
+    for date, raw_stamp in raw_timestamps.items():
+        stamp = parse_remote_iso_datetime(raw_stamp)
+        if date not in normalized_points or stamp is None or stamp.astimezone(timezone.utc).date().isoformat() != date:
+            raise RuntimeError(f"Refusing to use {key}[{field}]: invalid sampling time for {date!r}.")
+        timestamps[date] = stamp.astimezone(timezone.utc).isoformat()
+    return _history_entry_from_points(name, normalized_points, timestamps=timestamps, max_points=None)
 
 
 def decode_watchcount_history(platform: str, raw: object) -> dict[str, dict]:
@@ -575,15 +581,21 @@ def _history_entry_from_points(
     name: str,
     points: dict[str, int | float],
     *,
+    timestamps: dict[str, str] | None = None,
     max_points: int | None = WATCHCOUNT_HISTORY_MAX_POINTS,
 ) -> dict:
     dates = sorted(points)
     if max_points is not None:
         dates = dates[-max_points:]
-    return {
+    entry = {
         "name": name,
         "points": [[date_text, points[date_text]] for date_text in dates],
     }
+    if timestamps:
+        retained_timestamps = {date: timestamps[date] for date in dates if date in timestamps}
+        if retained_timestamps:
+            entry["fetched_at_by_date"] = retained_timestamps
+    return entry
 
 
 def merge_watchcount_history(
@@ -607,6 +619,7 @@ def merge_watchcount_history(
             merged[field] = _history_entry_from_points(
                 entry["name"],
                 points,
+                timestamps=entry.get("fetched_at_by_date"),
                 max_points=max_points,
             )
     for drama_id, item in payload["counts"].items():
@@ -620,6 +633,17 @@ def merge_watchcount_history(
             continue
         entry = merged.get(field, {"name": existing_names.get(field, ""), "points": []})
         points = {point[0]: point[1] for point in entry["points"]}
+        timestamps = dict(entry.get("fetched_at_by_date", {}))
+        sampled_at = parse_remote_iso_datetime(item.get("fetched_at"))
+        if sampled_at is not None:
+            sampled_at = sampled_at.astimezone(timezone.utc)
+            if sampled_at.date().isoformat() != current_date:
+                sampled_at = None
+        published_at = parse_remote_iso_datetime(timestamps.get(current_date))
+        if published_at is not None and (sampled_at is None or sampled_at <= published_at):
+            continue
+        if sampled_at is not None:
+            timestamps[current_date] = sampled_at.isoformat()
         points[current_date] = number
         name = item.get("name")
         if isinstance(name, str) and name.strip():
@@ -627,6 +651,7 @@ def merge_watchcount_history(
         merged[field] = _history_entry_from_points(
             entry["name"],
             points,
+            timestamps=timestamps,
             max_points=max_points,
         )
     return dict(sorted(merged.items()))
@@ -679,12 +704,51 @@ def sync_remote_watchcount_if_newer(
     return True
 
 
+def _pending_watchcount_observations(
+    path: Path, observed_counts: dict[str, dict], excluded: set[str],
+) -> tuple[list[Path], dict[str, dict[str, tuple[datetime, dict]]]]:
+    pending_files: list[Path] = []
+    batches: list[dict] = []
+    for pending_file in sorted(pending_watchcount_dir(path).glob("*.json")):
+        try:
+            batch = json.loads(pending_file.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            continue
+        if not isinstance(batch, dict):
+            raise RuntimeError(f"Invalid pending watchcount batch: {pending_file}")
+        pending_files.append(pending_file)
+        batches.append(batch)
+    batches.append(observed_counts)
+
+    observations: dict[str, dict[str, tuple[datetime, dict]]] = {}
+    for batch in batches:
+        for drama_id, entry in batch.items():
+            if drama_id in excluded:
+                continue
+            if not isinstance(entry, dict) or not is_numeric_drama_id(drama_id):
+                raise RuntimeError(f"Invalid pending watchcount observation for {path.name}, ID={drama_id}")
+            fetched_at = parse_remote_iso_datetime(entry.get("fetched_at"))
+            if fetched_at is None or _watchcount_number(entry.get("view_count")) is None:
+                raise RuntimeError(f"Invalid pending watchcount observation for {path.name}, ID={drama_id}")
+            date = fetched_at.astimezone(timezone.utc).date().isoformat()
+            dated = observations.setdefault(date, {})
+            previous = dated.get(drama_id)
+            if previous is None or fetched_at >= previous[0]:
+                dated[drama_id] = (fetched_at, entry)
+    return pending_files, observations
+
+
+def _watchcount_entry_fetched_at(entry: object) -> datetime | None:
+    return parse_remote_iso_datetime(entry.get("fetched_at")) if isinstance(entry, dict) else None
+
+
 def upload_watchcount_file(
     platform: str,
     path: Path,
     *,
     upstash=upstash_request,
     excluded_drama_ids: set[str] | None = None,
+    observed_counts: dict[str, dict] | None = None,
 ) -> None:
     payload = load_watchcount_payload(path)
     latest_key = watchcount_key(platform, "latest")
@@ -698,7 +762,10 @@ def upload_watchcount_file(
         }
     updated_at = watchcount_updated_at(payload) or datetime.now(timezone.utc)
     current_date = updated_at.astimezone(timezone.utc).date().isoformat()
-    encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    pending_files = []
+    observations = {}
+    if observed_counts is not None:
+        pending_files, observations = _pending_watchcount_observations(path, observed_counts, excluded)
     history_key = watchcount_key(platform, "history")
     for attempt in range(3):
         raw_latest = upstash(["GET", latest_key])
@@ -706,6 +773,19 @@ def upload_watchcount_file(
             raise RuntimeError(f"Refusing to publish {path.name}: {latest_key} is missing")
         current_latest = decode_remote_watchcount_payload(latest_key, raw_latest)
         assert_watchcount_payload_is_safe(latest_key, current_latest)
+        latest_counts = dict(payload["counts"])
+        latest_meta = payload["_meta"]
+        if observed_counts is not None:
+            remote_updated_at = watchcount_updated_at(current_latest)
+            if remote_updated_at is not None and remote_updated_at > updated_at:
+                latest_meta = current_latest["_meta"]
+            for drama_id, remote_entry in current_latest["counts"].items():
+                if drama_id in excluded:
+                    continue
+                local_time = _watchcount_entry_fetched_at(latest_counts.get(drama_id))
+                remote_time = _watchcount_entry_fetched_at(remote_entry)
+                if local_time is None or (remote_time is not None and remote_time >= local_time):
+                    latest_counts[drama_id] = remote_entry
 
         raw_history = upstash(["HGETALL", history_key])
         raw_pairs = _watchcount_history_pairs(raw_history, key=history_key)
@@ -715,17 +795,63 @@ def upload_watchcount_file(
         existing_history = decode_watchcount_history(platform, raw_history)
         allowed_dates = sorted({
             current_date,
+            *observations,
             *(point[0] for entry in existing_history.values() for point in entry["points"]),
         })
         desired_history = merge_watchcount_history(
             existing_history,
-            payload,
+            payload if observed_counts is None else {"counts": {}},
             current_date,
             allowed_dates,
             max_points=WATCHCOUNT_HISTORY_MAX_POINTS,
         )
+        for date, entries in sorted(observations.items()):
+            history_counts = {}
+            for drama_id, (fetched_at, entry) in entries.items():
+                existing = existing_history.get(drama_id, {})
+                published_stamp = existing.get("fetched_at_by_date", {}).get(date)
+                published_at = parse_remote_iso_datetime(published_stamp)
+                latest_entry = latest_counts.get(drama_id)
+                latest_at = _watchcount_entry_fetched_at(latest_entry)
+                remote_entry = current_latest["counts"].get(drama_id) or {}
+                remote_time = _watchcount_entry_fetched_at(remote_entry)
+                remote_on_date = remote_time is not None and remote_time.astimezone(timezone.utc).date().isoformat() == date
+                remote_count = _watchcount_number(remote_entry.get("view_count")) if isinstance(remote_entry, dict) else None
+                if published_at is None:
+                    legacy_value = next((point[1] for point in existing.get("points", []) if point[0] == date), None)
+                    if legacy_value is not None:
+                        # Infer the timestamp only when latest matches this legacy point.
+                        matches_latest = remote_on_date and remote_count == legacy_value
+                        if matches_latest and remote_time >= fetched_at:
+                            continue
+                        newer_remote = remote_time is not None and remote_time > fetched_at
+                        if not matches_latest and (date < current_date or newer_remote):
+                            continue
+                if remote_on_date and remote_time >= fetched_at and remote_count is not None:
+                    fetched_at = remote_time
+                    entry = remote_entry
+                if published_at is not None and fetched_at <= published_at:
+                    if latest_at is None or latest_at <= published_at:
+                        published_count = next(value for day, value in existing["points"] if day == date)
+                        if latest_at != published_at or _watchcount_number(latest_entry.get("view_count")) != published_count:
+                            latest_counts[drama_id] = {
+                                "name": existing["name"] or entry.get("name", ""),
+                                "view_count": published_count,
+                                "fetched_at": published_stamp,
+                            }
+                    continue
+                history_counts[drama_id] = entry
+                if latest_at is None or fetched_at >= latest_at:
+                    latest_counts[drama_id] = entry
+            desired_history = merge_watchcount_history(
+                desired_history, {"counts": history_counts}, date, allowed_dates,
+                max_points=WATCHCOUNT_HISTORY_MAX_POINTS,
+            )
         for drama_id in excluded:
             desired_history.pop(drama_id, None)
+        encoded = json.dumps(
+            {**payload, "_meta": latest_meta, "counts": latest_counts}, ensure_ascii=False, separators=(",", ":"),
+        )
 
         desired_raw = {
             field: json.dumps(entry, ensure_ascii=False, separators=(",", ":"))
@@ -762,6 +888,8 @@ def upload_watchcount_file(
             )
             if verified_latest != encoded or verified_history != desired_history:
                 raise RuntimeError(f"Remote verification failed for {latest_key} and {history_key}")
+            for pending_file in pending_files:
+                pending_file.unlink(missing_ok=True)
             print(
                 f"[ok] atomically uploaded {path.name} -> {latest_key} + {history_key} "
                 f"({len(desired_history)} dramas)"

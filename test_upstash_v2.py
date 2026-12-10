@@ -463,6 +463,33 @@ class UpstashV2Tests(unittest.TestCase):
         self.assertEqual(sample["metrics"], {"view_count": 500, "danmaku_uid_count": 12, "subscription_num": 7, "PaidEpisodesCount": 5})
         self.assertEqual(sample["ranks"], [{"key": "hot", "name": "热榜", "position": 2}])
 
+    def test_same_day_explicitly_unavailable_danmaku_clears_old_count_until_recovered(self) -> None:
+        previous_date, date = "2026-09-28", "2026-09-29"
+        current_meta = {"dates": [previous_date, date], "retentionDates": 45}
+        current_fields = {"100": {"samples": {
+            previous_date: {"metrics": {"view_count": 80, "danmaku_uid_count": 15}},
+            date: {"metrics": {"view_count": 100, "danmaku_uid_count": 20}},
+        }}}
+        candidate_meta, candidate_fields = upstash_v2.build_normal_trend_v2({
+            "dates": [date],
+            "dramas": {"100": {"samples": {date: {
+                "metrics": {"view_count": 150, "danmaku_uid_count": None},
+                "danmaku_uid_unavailable": True,
+            }}}},
+        }, "missevan")
+        _, fields = upstash_v2.merge_normal_v2_authoritative(
+            current_meta, current_fields, candidate_meta, candidate_fields,
+        )
+        samples = fields["100"]["samples"]
+        self.assertEqual(samples[date]["metrics"], {"view_count": 150, "danmaku_uid_count": None})
+        self.assertTrue(samples[date]["danmaku_uid_unavailable"])
+        self.assertEqual(samples[previous_date], current_fields["100"]["samples"][previous_date])
+
+        recovered = {"100": {"samples": {date: {"metrics": {"danmaku_uid_count": 0}}}}}
+        _, fields = upstash_v2.merge_normal_v2_authoritative(current_meta, fields, candidate_meta, recovered)
+        self.assertEqual(fields["100"]["samples"][date]["metrics"], {"view_count": 150, "danmaku_uid_count": 0})
+        self.assertNotIn("danmaku_uid_unavailable", fields["100"]["samples"][date])
+
     def test_same_day_observed_empty_rank_list_clears_prior_rank(self) -> None:
         meta = {"version": 2, "platform": "missevan", "dates": ["2026-09-29"], "retentionDates": 45}
         current = {"100": {"samples": {"2026-09-29": {"metrics": {"view_count": 5}, "ranks": [{"key": "hot"}]}}}}
@@ -471,6 +498,21 @@ class UpstashV2Tests(unittest.TestCase):
         _meta, fields = upstash_v2.merge_normal_v2_authoritative(meta, current, meta, incoming)
 
         self.assertEqual(fields["100"]["samples"]["2026-09-29"]["ranks"], [])
+
+    def test_view_only_refresh_clears_todays_paid_episode_count(self) -> None:
+        date = "2026-09-29"
+        meta = {"version": 2, "platform": "missevan", "dates": [date], "retentionDates": 45}
+        current = {"100": {"samples": {date: {
+            "metrics": {"view_count": 5, "PaidEpisodesCount": 3, "danmaku_uid_count": 8},
+        }}}}
+        incoming = {"100": {"samples": {date: {
+            "metrics": {"view_count": 6, "PaidEpisodesCount": None, "danmaku_uid_count": None},
+        }}}}
+
+        _meta, fields = upstash_v2.merge_normal_v2_authoritative(meta, current, meta, incoming)
+        self.assertEqual(fields["100"]["samples"][date]["metrics"], {
+            "view_count": 6, "PaidEpisodesCount": None, "danmaku_uid_count": 8,
+        })
 
     def test_normal_v2_distinguishes_unobserved_ranks_from_observed_empty_ranks(self) -> None:
         payload = {

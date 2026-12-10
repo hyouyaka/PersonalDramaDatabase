@@ -9,7 +9,10 @@ from unittest.mock import Mock, call, patch
 
 import requests
 
+import platform_sync
 import refresh_watch_counts
+import sync_new_drama_ids
+from test_sync_new_drama_ids import WatchcountFakeUpstash
 
 
 class RefreshWatchCountsCliTests(unittest.TestCase):
@@ -27,6 +30,79 @@ class RefreshWatchCountsCliTests(unittest.TestCase):
         self.ensure_archives_patcher = patch.object(refresh_watch_counts, "ensure_remote_archive_keys")
         self.ensure_archives_patcher.start()
         self.addCleanup(self.ensure_archives_patcher.stop)
+
+    def test_retry_after_watchcount_publish_failure_replays_original_date_on_cache_hit(self) -> None:
+        for commit_before_failure in (False, True):
+            with self.subTest(commit_before_failure=commit_before_failure), tempfile.TemporaryDirectory() as tmp:
+                fake = WatchcountFakeUpstash()
+                root = Path(tmp)
+                counts_path = root / "missevan-watch-counts.json"
+                info_path = root / "missevan-drama-info.json"
+                initial = json.loads(fake.strings[fake.latest_key])
+                initial["counts"]["200"] = {"name": "未刷新", "view_count": 9, "fetched_at": "2026-07-03T00:00:00+00:00"}
+                counts_path.write_text(json.dumps(initial), encoding="utf-8")
+                info_path.write_text(json.dumps({"100": {"dramaId": 100, "title": "目标剧"}}), encoding="utf-8")
+                historic_points = json.loads(fake.hashes[fake.history_key]["200"])["points"]
+                fake.hashes[fake.history_key]["200"] = json.dumps(
+                    json.loads(fake.hashes[fake.history_key]["200"]), ensure_ascii=False, separators=(",", ":")
+                )
+                requester = Mock(request_count=1, last_backoff_seconds=0)
+                requester.request_json.return_value = {"info": {"drama": {"id": 100, "name": "目标剧", "view_count": 444}}}
+                sampling_time = "2026-07-10T23:50:00.123456+00:00"
+                retry_time = "2026-07-11T00:10:00+00:00"
+                publish_interrupted = False
+
+                def upstash(command):
+                    nonlocal publish_interrupted
+                    if command[0] == "EVAL" and not publish_interrupted:
+                        publish_interrupted = True
+                        if commit_before_failure:
+                            fake(command)
+                        raise requests.ConnectionError("publish response unavailable")
+                    return fake(command)
+
+                def upload(platform, path, **kwargs):
+                    return sync_new_drama_ids.upload_watchcount_file(platform, path, upstash=upstash, **kwargs)
+
+                def sync(platform, path, **kwargs):
+                    return sync_new_drama_ids.sync_remote_watchcount_if_newer(platform, path, upstash=fake, **kwargs)
+
+                with (
+                    patch.object(refresh_watch_counts, "MISSEVAN_COUNTS_PATH", counts_path),
+                    patch.object(refresh_watch_counts, "MISSEVAN_INFO_PATH", info_path),
+                    patch.object(refresh_watch_counts, "sync_remote_watchcount_if_newer", side_effect=sync),
+                    patch.object(refresh_watch_counts, "upload_watchcount_file", side_effect=upload),
+                    patch.object(refresh_watch_counts, "publish_info_observations", return_value={}),
+                    patch.object(refresh_watch_counts, "MissevanRequester", return_value=requester),
+                    patch.object(refresh_watch_counts, "load_env_file"),
+                    patch.object(refresh_watch_counts, "datetime", wraps=datetime) as clock,
+                    patch.object(platform_sync, "utc_now", return_value=sampling_time) as cache_time,
+                    patch("builtins.print"),
+                ):
+                    clock.now.return_value = datetime.fromisoformat(sampling_time)
+                    with self.assertRaisesRegex(requests.ConnectionError, "publish response unavailable"):
+                        refresh_watch_counts.main(["--missevan", "100"])
+                    pending_dir = platform_sync.pending_watchcount_dir(counts_path)
+                    self.assertEqual(len(list(pending_dir.glob("*.json"))), 1)
+
+                    clock.now.return_value = datetime.fromisoformat(retry_time)
+                    cache_time.return_value = retry_time
+                    self.assertEqual(refresh_watch_counts.main(["--missevan", "100"]), 0)
+                    requester.request_json.assert_called_once()
+                    self.assertEqual(list(pending_dir.glob("*.json")), [])
+                    retry_publish = [command for command in fake.commands if command[0] == "EVAL"][-1]
+                    self.assertEqual(retry_publish[7], 0 if commit_before_failure else 1)
+                    self.assertEqual(refresh_watch_counts.main(["--missevan", "100"]), 0)
+                    requester.request_json.assert_called_once()
+
+                points = json.loads(fake.hashes[fake.history_key]["100"])["points"]
+                self.assertEqual(points.count(["2026-07-10", 444]), 1)
+                self.assertFalse(any(date == "2026-07-11" for date, _count in points))
+                self.assertEqual(json.loads(fake.hashes[fake.history_key]["200"])["points"], historic_points)
+                latest = json.loads(fake.strings[fake.latest_key])["counts"]
+                self.assertEqual(latest["100"]["fetched_at"], sampling_time)
+                self.assertEqual(latest["100"]["view_count"], 444)
+                self.assertEqual(latest["200"], initial["counts"]["200"])
 
     def test_default_all_mode_runs_missevan_and_manbo_concurrently(self) -> None:
         missevan_started = threading.Event()
@@ -128,6 +204,7 @@ class RefreshWatchCountsCliTests(unittest.TestCase):
             "missevan",
             refresh_watch_counts.MISSEVAN_COUNTS_PATH,
             excluded_drama_ids=set(),
+            observed_counts={},
         )
 
     def test_parallel_418_still_publishes_completed_manbo_result(self) -> None:
@@ -170,11 +247,13 @@ class RefreshWatchCountsCliTests(unittest.TestCase):
                     "missevan",
                     refresh_watch_counts.MISSEVAN_COUNTS_PATH,
                     excluded_drama_ids=set(),
+                    observed_counts={},
                 ),
                 call(
                     "manbo",
                     refresh_watch_counts.MANBO_COUNTS_PATH,
                     excluded_drama_ids=set(),
+                    observed_counts={},
                 ),
             ],
         )
@@ -249,11 +328,13 @@ class RefreshWatchCountsCliTests(unittest.TestCase):
                     "missevan",
                     refresh_watch_counts.MISSEVAN_COUNTS_PATH,
                     excluded_drama_ids=set(),
+                    observed_counts={},
                 ),
                 call(
                     "manbo",
                     refresh_watch_counts.MANBO_COUNTS_PATH,
                     excluded_drama_ids=set(),
+                    observed_counts={},
                 ),
             ],
         )
@@ -496,7 +577,7 @@ class ArchiveRetryQueueTests(unittest.TestCase):
                 self.assertEqual(archived, [("1", expected_reason)])
                 self.assertEqual(now[0], 210)
 
-    def test_four_missevan_403s_record_null_without_archiving(self) -> None:
+    def test_four_missevan_403s_preserve_cached_watchcount_without_archiving(self) -> None:
         store = {"100": {"dramaId": 100, "title": "伪风控剧"}}
         cache = {
             "_meta": {},
@@ -517,7 +598,6 @@ class ArchiveRetryQueueTests(unittest.TestCase):
             patch.object(refresh_watch_counts, "load_json", return_value=store),
             patch.object(refresh_watch_counts, "load_cache", return_value=cache),
             patch.object(refresh_watch_counts, "MissevanRequester", return_value=requester),
-            patch.dict(refresh_watch_counts.ARCHIVE_ENABLED, {"missevan": False}),
             patch.object(refresh_watch_counts, "ARCHIVE_RETRY_DELAYS", (0, 0, 0)),
             patch.object(refresh_watch_counts, "apply_local_archive_candidates") as apply_archive,
             patch.object(refresh_watch_counts, "save_cache"),
@@ -529,13 +609,14 @@ class ArchiveRetryQueueTests(unittest.TestCase):
         self.assertEqual(stats["failed"], 1)
         self.assertEqual(stats["archived"], 0)
         self.assertEqual(stats["archive_candidates"], {})
-        self.assertIsNone(cache["counts"]["100"]["view_count"])
+        self.assertEqual(cache["counts"]["100"]["view_count"], 123)
+        self.assertEqual(cache["counts"]["100"]["fetched_at"], "2026-07-01T00:00:00+00:00")
+        self.assertEqual(stats["failed_drama_ids"], ["100"])
         self.assertEqual(cache["counts"]["100"]["name"], "旧名称")
         self.assertIn("100", store)
         apply_archive.assert_not_called()
 
     def test_enabled_missevan_archive_receives_four_403_candidate(self) -> None:
-        self.assertTrue(refresh_watch_counts.ARCHIVE_ENABLED["missevan"])
         store = {"100": {"dramaId": 100, "title": "已下架剧"}}
         cache = {"_meta": {}, "counts": {"100": {"view_count": 123}}}
         requester = Mock()
@@ -547,6 +628,7 @@ class ArchiveRetryQueueTests(unittest.TestCase):
             patch.object(refresh_watch_counts, "load_json", return_value=store),
             patch.object(refresh_watch_counts, "load_cache", return_value=cache),
             patch.object(refresh_watch_counts, "MissevanRequester", return_value=requester),
+            patch.dict(refresh_watch_counts.ARCHIVE_ENABLED, {"missevan": True}),
             patch.object(refresh_watch_counts, "ARCHIVE_RETRY_DELAYS", (0, 0, 0)),
             patch.object(refresh_watch_counts, "apply_local_archive_candidates") as apply_archive,
             patch.object(refresh_watch_counts, "save_cache"),
@@ -565,6 +647,109 @@ class ArchiveRetryQueueTests(unittest.TestCase):
         apply_archive.assert_called_once_with(
             "missevan", store, cache, stats["archive_candidates"]
         )
+
+    def test_missevan_watchcount_fallback_uses_only_the_first_three_saved_sound_ids(self) -> None:
+        for eligible, third_count in ((True, 0), (True, None), (False, None)):
+            with self.subTest(eligible=eligible, third_count=third_count):
+                node = {"dramaId": 100, "title": "测试剧", "soundIds": [1, "2", 3, 4]}
+                store = {"100": node}
+                previous = {"name": "旧名称", "view_count": 123, "fetched_at": "2026-07-01T00:00:00+00:00"}
+                cache = {"_meta": {}, "counts": {"100": previous.copy()}}
+                requester = Mock(request_count=0, last_backoff_seconds=0)
+                requester.request_json.side_effect = [
+                    *[self.http_error(403) for _ in range(4)],
+                    self.http_error(404),
+                    {"info": {"drama": {"id": 999, "view_count": 555}}},
+                    {"info": {"drama": {"id": 100, "view_count": third_count}}},
+                ]
+                with (
+                    patch.object(refresh_watch_counts, "load_json", return_value=store),
+                    patch("platform_sync.load_json", return_value=[100] if eligible else [999]),
+                    patch.object(refresh_watch_counts, "load_cache", return_value=cache),
+                    patch.object(refresh_watch_counts, "MissevanRequester", return_value=requester),
+                    patch.object(refresh_watch_counts, "ARCHIVE_RETRY_DELAYS", (0, 0, 0)),
+                    patch.object(refresh_watch_counts, "save_cache"),
+                    patch.object(refresh_watch_counts, "save_missevan_store"),
+                    patch("builtins.print"),
+                ):
+                    stats = refresh_watch_counts.refresh_missevan_watch_counts(refresh_all=True)
+
+                query_paths = [request.args[0].split("/dramaapi/")[1] for request in requester.request_json.call_args_list]
+                self.assertEqual(query_paths[:4], ["getdrama?drama_id=100"] * 4)
+                self.assertEqual(query_paths[4:], ["getdramabysound?sound_id=" + str(i) for i in range(1, 4)] if eligible else [])
+                self.assertEqual(store, {"100": {"dramaId": 100, "title": "测试剧", "soundIds": [1, "2", 3, 4]}})
+                self.assertEqual(stats["archive_candidates"], {})
+                if third_count is None:
+                    self.assertEqual(cache["counts"]["100"], previous)
+                    self.assertEqual(stats["failed_drama_ids"], ["100"])
+                else:
+                    self.assertEqual(cache["counts"]["100"]["view_count"], third_count)
+                    self.assertNotEqual(cache["counts"]["100"]["fetched_at"], previous["fetched_at"])
+                    self.assertEqual(stats["failed_drama_ids"], [])
+
+    def test_four_manbo_delisted_responses_preserve_active_record_and_count(self) -> None:
+        record = {"dramaId": "100", "name": "测试剧"}
+        store = {"records": [record]}
+        previous = {"name": "测试剧", "view_count": 123, "fetched_at": "2026-07-01T00:00:00+00:00"}
+        cache = {"_meta": {}, "counts": {"100": previous.copy()}}
+        with (
+            patch.object(refresh_watch_counts, "load_json", return_value=store),
+            patch.object(refresh_watch_counts, "load_cache", return_value=cache),
+            patch.object(refresh_watch_counts, "request_manbo_json", return_value={"code": 400, "msg": "作品已下架"}) as request,
+            patch.object(refresh_watch_counts, "ARCHIVE_RETRY_DELAYS", (0, 0, 0)),
+            patch.object(refresh_watch_counts, "apply_local_archive_candidates") as archive,
+            patch.object(refresh_watch_counts, "save_cache"),
+            patch.object(refresh_watch_counts, "save_json"),
+            patch("builtins.print"),
+        ):
+            stats = refresh_watch_counts.refresh_manbo_watch_counts(refresh_all=True)
+
+        self.assertEqual(request.call_count, 4)
+        self.assertEqual(stats["failed_drama_ids"], ["100"])
+        self.assertEqual(stats["archive_candidates"], {})
+        self.assertEqual(store["records"], [record])
+        self.assertEqual(cache["counts"]["100"], previous)
+        archive.assert_not_called()
+
+    def test_missevan_failed_sound_fallback_continues_except_on_418(self) -> None:
+        for rate_limited in (False, True):
+            with self.subTest(rate_limited=rate_limited):
+                store = {
+                    "361": {"dramaId": 361, "title": "失败剧", "soundIds": ["201"]},
+                    "362": {"dramaId": 362, "title": "后续剧", "createTime": "2026-01"},
+                }
+                previous = {"name": "失败剧", "view_count": 10, "fetched_at": "2026-07-03T00:00:00+00:00"}
+                cache = {"_meta": {}, "counts": {"361": previous.copy()}}
+                requester = Mock(request_count=0, last_backoff_seconds=0)
+                requester.request_json.side_effect = [
+                    self.http_error(404),
+                    RuntimeError("HTTP_418") if rate_limited else self.http_error(404),
+                    {"info": {"drama": {"id": 362, "name": "后续剧", "view_count": 20}}},
+                ]
+                with (
+                    patch.object(refresh_watch_counts, "load_json", return_value=store),
+                    patch("platform_sync.load_json", return_value=[361, 362]),
+                    patch.object(refresh_watch_counts, "load_cache", return_value=cache),
+                    patch.object(refresh_watch_counts, "MissevanRequester", return_value=requester),
+                    patch.object(refresh_watch_counts, "save_cache"),
+                    patch.object(refresh_watch_counts, "save_missevan_store"),
+                    patch("builtins.print") as log,
+                ):
+                    if rate_limited:
+                        with self.assertRaises(refresh_watch_counts.MissevanRefreshInterrupted) as interrupted:
+                            refresh_watch_counts.refresh_missevan_watch_counts(refresh_all=True)
+                        stats = interrupted.exception.stats
+                    else:
+                        stats = refresh_watch_counts.refresh_missevan_watch_counts(refresh_all=True)
+
+                self.assertEqual(stats["failed_drama_ids"], ["361"])
+                self.assertEqual(cache["counts"]["361"], previous)
+                self.assertTrue(any("通过 dramaId 查询播放量失败 ID=361" in args[0] for args, _ in log.call_args_list))
+                self.assertEqual(requester.request_json.call_count, 2 if rate_limited else 3)
+                if rate_limited:
+                    self.assertEqual(stats["observed_counts"], {})
+                else:
+                    self.assertEqual(stats["observed_counts"], {"362": cache["counts"]["362"]})
 
     def test_manbo_archive_signal_requires_both_code_and_message(self) -> None:
         self.assertEqual(
@@ -648,8 +833,9 @@ class InfoRefreshTests(unittest.TestCase):
                     patch.object(refresh_watch_counts, "save_missevan_store"),
                     patch("builtins.print"),
                 ):
-                    with self.assertRaisesRegex(RuntimeError, "ResponseDramaMismatch"):
-                        refresh_watch_counts.refresh_missevan_watch_counts(refresh_all=True)
+                    stats = refresh_watch_counts.refresh_missevan_watch_counts(refresh_all=True)
+                self.assertEqual(stats["failed_drama_ids"], ["100"])
+                self.assertEqual(stats["observed_counts"], {})
                 self.assertEqual(store, original_store)
                 self.assertEqual(cache["counts"], original_counts)
                 requester.request_json.assert_called_once()
@@ -762,13 +948,16 @@ class InfoRefreshTests(unittest.TestCase):
             patch("platform_sync.requests.get", side_effect=[success, failure, failure, failure, failure]) as get,
             patch("builtins.print"),
         ):
-            with self.assertRaises(requests.HTTPError):
-                refresh_watch_counts.refresh_missevan_watch_counts(refresh_all=True)
+            stats = refresh_watch_counts.refresh_missevan_watch_counts(refresh_all=True)
 
         self.assertEqual(get.call_count, 5)
+        self.assertEqual(stats["failed_drama_ids"], ["39622"])
+        self.assertEqual(stats["observed_counts"], {"100": cache["counts"]["100"]})
         self.assertEqual(cache["counts"]["100"]["view_count"], 10)
         self.assertEqual(cache["counts"]["39622"], previous)
-        save_counts.assert_called_once_with(refresh_watch_counts.MISSEVAN_COUNTS_PATH, cache)
+        save_counts.assert_called_once_with(
+            refresh_watch_counts.MISSEVAN_COUNTS_PATH, cache, pending_observations=stats["observed_counts"]
+        )
         save_info.assert_called_once_with(refresh_watch_counts.MISSEVAN_INFO_PATH, store)
         archive.assert_not_called()
 

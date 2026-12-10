@@ -42,11 +42,10 @@ ARCHIVE_SIGNALS = {
         "payloadMessage": "作品已下架",
     },
 }
-# Both platforms use the delayed four-response confirmation queue before
-# moving active info and watchcount data into the archive.
+# Keep the four-response confirmation queue while automatic moves are paused.
 ARCHIVE_ENABLED = {
-    "missevan": True,
-    "manbo": True,
+    "missevan": False,
+    "manbo": False,
 }
 ARCHIVE_RETRY_DELAYS = (30.0, 60.0, 120.0)
 ARCHIVE_PUBLISH_MAX_ATTEMPTS = 3

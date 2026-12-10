@@ -45,6 +45,8 @@ PersonalDramaDatabase_architecture.md
 
 # Local JSON data snapshots
 /*.json
+!/missevan-watchcount-fallback-ids.json
+/*-watch-counts.pending/
 /drama-series-info.json
 /missevan&manbo-cvid-map.json
 /DramasByCV.sqlite

@@ -107,9 +107,12 @@ python restore_retired_upstash.py --env-file F:/VSProjects/PersonalDramaDatabase
 
 - 数值为按声音/分集 ID 去重的付费集数，沿用弹幕采集的付费及会员判定；与弹幕 UID 数无关。
 - 趋势中 `0` 表示已取得分集列表且没有付费集；`null` 或字段缺失表示没有可用的本轮观测，消费端不能据此判定零集。
-- latest 保留最近一次成功观测的集数；是否属于本次采样，以趋势的对应日期为准。
+- 日更取得新播放量而付费分集 ID 无法完整统计时，最新榜单和当天趋势的付费集数均记为 `null`。
 - 复用现有详情及弹幕请求；跳过弹幕时，有效详情分集列表仍会更新集数。
+- 猫耳日更的 `soundId` 备用查询只取播放量。付费集数以 `dramaId` 返回的分集列表为准，包括明确空列表对应的 `0`。
 - 仅从新采样开始记录，不回填历史日期。弹幕失败不会清空已取得的集数；后续弹幕修复保留该字段。
+- 猫耳仅刷新弹幕和弹幕修复遇到分集列表缺失或付费状态未知时会重试。确认没有付费分集时，弹幕 UID 数记为 `0`。
+- 猫耳日更首轮缺少可用付费分集信息时，本轮弹幕直接记为缺测。仅刷新弹幕时，分集状态未知会保留上次已确认的付费集数。
 - 每日入口与参数不变。服务器同步本次代码后，下次 `run_daily_update.ps1` 自动采集并发布。
 
 这个仓库现在把数据维护拆成了 3 段：
@@ -228,10 +231,8 @@ python append_missevan_ids.py 87590 91872 88696
 也不会进入搜索、CV 映射或虚拟 ID 分配流程。姓名中附带的装饰符号保持原样。
 带编号的前采、后采不会被当作正剧首集，也不会用于推断首集月份。
 
-猫耳 metadata 连续四次 HTTP 403 后复用 `archive_manager` 的统一归档流程，
-信息与播放量分别保存到两个 `version=1 / records` 归档文件；即使关闭播放量刷新，
-仍会迁移已有播放量缓存。`append_missevan_ids.py` 会先通过统一 CAS/Lua 发布归档，
-保存远端 latest/history，再合并本轮活跃 metadata；归档发布不会覆盖本轮本地刷新结果。
+猫耳 metadata 连续四次 HTTP 403 后保留活跃记录。开启播放量刷新时，按下文的
+猫耳备用规则尝试更新播放量。
 
 ## 2. 追加漫播 ID
 
@@ -305,7 +306,7 @@ CV map 的 `manboIdSource` 区分 `generated` / `platform`；虚拟 ID 不用于
 - 更新双平台 watchcount 缓存
 - 复用详情响应更新 info 中的封面、付费、会员和 `soundIds`
 - 使用 `--refresh-all` 时，对所有 `createTime` 为空的活跃剧集尝试补全；漫播复用详情响应，猫耳仅在需要时追加分集详情请求
-- 双平台满足各自的四次复核条件后执行 info/watchcount 归档
+- 双平台暂停自动归档，过去已归档的作品继续留在归档库
 - 不更新 SQLite
 
 缓存规则：
@@ -313,14 +314,17 @@ CV map 的 `manboIdSource` 区分 `generated` / `platform`；虚拟 ID 不用于
 - 如果某条 `fetched_at` 距当前不足 1 小时，则跳过
 - 适合猫耳触发 `418` 后断点继续
 - 猫耳 HTTP 403、漫播响应 `code=400` 且 `msg=作品已下架` 时按 30/60/120 秒延迟重试；包含首次请求共 4 次
-- 猫耳连续 4 次 HTTP 403 后归档；该规则依赖状态码，403 也可能来自风控，播放量为 0 本身不构成下架依据
-- `ARCHIVE_ENABLED["missevan"]` 已开启；漫播连续 4 次明确下架响应仍正常归档
+- 猫耳主查询和备用查询均未取得播放量时，记录失败并继续下一部作品；触发 HTTP 418 时中断
+- 历史只写入本轮成功取得的播放量，latest 保留未刷新作品的原播放量和抓取时间
+- 本地暂存尚未确认发布的播放量。发布失败后重跑，即使命中缓存也按原采样日期补发；同一作品每天只保留一个历史点
+- 猫耳备用查询仅适用于 2026-12-10 远端活跃库快照内且当前仍在活跃库的作品，ID 固定在 `missevan-watchcount-fallback-ids.json`
+- 猫耳 dramaId 查询失败时，按活跃记录中 `soundIds` 的顺序最多取前三个调用 `getdramabysound`，采用首个剧集 ID 匹配且有效的 `info.drama.view_count`
 - 命中这些状态的作品进入延迟队列，首轮继续抓取其他作品
 
 远端 Upstash 播放量存储：
 
 - `missevan:watchcount:latest` / `manbo:watchcount:latest`：当前最新快照
-- `missevan:watchcount:history` / `manbo:watchcount:history`：Redis Hash，field 为 dramaId，value 为包含 `name` 和 `points` 的 JSON 字符串
+- `missevan:watchcount:history` / `manbo:watchcount:history`：Redis Hash，field 为 dramaId，value 保存 `name`、`points` 和可选的 `fetched_at_by_date`。补发时以同日采样时间判定新旧，时间完全相同时沿用已发布的样本。历史旧点缺少时间且无法用 latest 确认采样顺序时，跨日补发保留已有点。
 - `{platform}:info:archive:v1`：已归档 info 记录
 - `{platform}:watchcount:archive:v1`：归档时的 latest 和 history points
 - 发布时先严格读取 latest/history，再通过 Lua/CAS 原子更新 latest 与受影响的 history field；每条 history 最多保留最近 32 点
