@@ -24,7 +24,7 @@ from platform_sync import is_excluded_drama, iter_missevan_nodes
 
 ROOT = Path(__file__).resolve().parent
 PLATFORMS = {"missevan": "猫耳", "manbo": "漫播"}
-IGNORED_FIELDS = frozenset({"cover", "coverPic", "largePic", "sharePicUrl", "soundIds"})
+IGNORED_FIELDS = frozenset({"cover", "coverPic", "largePic", "sharePicUrl", "soundIds", "paidSoundIds"})
 READ_KEYS = (
     "missevan:info:v2", "manbo:info:v2",
     "missevan:info:meta:v2", "manbo:info:meta:v2",

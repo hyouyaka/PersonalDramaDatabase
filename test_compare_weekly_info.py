@@ -81,11 +81,13 @@ class ArchiveComparisonTests(unittest.TestCase):
 
     def test_cover_sound_ids_filter_does_not_hide_substantive_changes(self):
         before = {"100": {"dramaId": 100, "cover": "old", "soundIds": [1]},
-                  "200": {"dramaId": 200, "cover": "old", "needpay": False}}
+                  "200": {"dramaId": 200, "cover": "old", "needpay": False},
+                  "300": {"dramaId": 300, "soundIds": ["1", "2"]}}
         after = {"100": {"dramaId": 100, "cover": "new", "soundIds": [2]},
-                 "200": {"dramaId": 200, "cover": "new", "needpay": True}}
+                 "200": {"dramaId": 200, "cover": "new", "needpay": True, "paidSoundIds": ["3"]},
+                 "300": {"dramaId": 300, "soundIds": ["1", "2"], "paidSoundIds": ["2"]}}
         result = compare.compare(before, after)
-        self.assertEqual(result["cosmetic"], ["100"])
+        self.assertEqual(result["cosmetic"], ["100", "300"])
         self.assertEqual(result["changed"], {"200": {"needpay": [False, True]}})
 
 

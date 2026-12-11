@@ -778,13 +778,60 @@ def preferred_sound_id(info: dict) -> tuple[str, bool]:
 
 
 def all_sound_ids(info: dict) -> list[str]:
+    groups = info.get("episodes")
+    episodes = groups.get("episode") if isinstance(groups, dict) else None
+    if not isinstance(episodes, list):
+        return []
     out: list[str] = []
-    episodes = (info.get("episodes") or {}).get("episode") or []
     for ep in episodes:
+        if not isinstance(ep, dict):
+            continue
         sound_id = str(ep.get("sound_id") or "").strip()
         if sound_id and sound_id not in out:
             out.append(sound_id)
     return out
+
+
+def _missevan_episode_payment_status(episode: dict) -> bool | None:
+    raw_price = episode.get("price")
+    if raw_price in (None, ""):
+        price = 0
+    elif type(raw_price) in (int, float) and 0 <= raw_price < float("inf"):
+        price = raw_price
+    elif isinstance(raw_price, str) and is_numeric_drama_id(raw_price):
+        price = int(raw_price)
+    else:
+        return None
+    need_pay = episode.get("need_pay")
+    if need_pay in (1, "1") or price > 0:
+        return True
+    if need_pay in (0, "0"):
+        return False
+    return None
+
+
+def missevan_sound_id(value: object) -> str:
+    if type(value) not in (int, str) or not is_numeric_drama_id(value):
+        return ""
+    return str(value).strip().lstrip("0")
+
+
+def missevan_paid_sound_ids(episodes: object) -> list[str] | None:
+    if not isinstance(episodes, list):
+        return None
+    paid_sounds: list[str] = []
+    for episode in episodes:
+        if not isinstance(episode, dict):
+            return None
+        sound_id = missevan_sound_id(episode.get("sound_id"))
+        if not sound_id:
+            return None
+        is_paid = _missevan_episode_payment_status(episode)
+        if is_paid is None:
+            return None
+        if is_paid:
+            paid_sounds.append(sound_id)
+    return list(dict.fromkeys(paid_sounds))
 
 
 def extract_label_names(category_labels: Iterable[dict]) -> list[str]:

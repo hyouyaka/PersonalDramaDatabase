@@ -419,6 +419,57 @@ class RankFetch418CheckpointTests(unittest.TestCase):
         self.assertIsNone(observed["PaidEpisodesCount"])
         self.assertIsNone(observed["danmaku_uid_count"])
 
+    def test_daily_missevan_403_uses_saved_paid_ids_even_without_new_view_count(self) -> None:
+        for fallback_count in (None, 150):
+            with self.subTest(fallback_count=fallback_count):
+                store = self._store()
+                entry = {"name": "活跃作品", "view_count": 100}
+                store["missevan"]["dramas"]["361"] = entry
+                primary = "https://www.missevan.com/dramaapi/getdrama?drama_id=361"
+                backup = "https://www.missevan.com/dramaapi/getdramabysound?sound_id=85213"
+                forbidden = requests.Response()
+                forbidden.status_code = 403
+                requester = Mock()
+                requester.request_json.side_effect = [
+                    requests.HTTPError("403 Forbidden", response=forbidden),
+                    {"info": {"drama": {"id": 361, "view_count": fallback_count},
+                              "episodes": {"episode": [{"sound_id": "85213", "need_pay": 1}]}}},
+                ]
+                with (
+                    patch.object(fetch_rank_data, "_load_upstash_json", return_value={
+                        "361": {"dramaId": 361, "soundIds": ["85213"],
+                                "paidSoundIds": ["85214", 85212, "85214"]},
+                    }) as load_library,
+                    patch("platform_sync.load_json", return_value=[361] if fallback_count is not None else []),
+                    patch.object(fetch_rank_data.requests, "get", side_effect=[
+                        Mock(text='<i><d p="0,0,0,0,0,0,u1"/></i>'),
+                        Mock(text='<i><d p="0,0,0,0,0,0,u1"/><d p="0,0,0,0,0,0,u2"/></i>'),
+                    ]) as get,
+                    patch.object(fetch_rank_data.time, "sleep"),
+                    patch.object(fetch_rank_data, "save_json"),
+                    patch("builtins.print"),
+                ):
+                    pending = {"361"}
+                    fetch_rank_data.fetch_missevan_drama_details(
+                        requester, pending.copy(), store, skip_danmaku=False, pending_ids=pending,
+                    )
+
+                load_library.assert_called_once_with("missevan:info:v2")
+                self.assertEqual(
+                    [req.args[0] for req in requester.request_json.call_args_list],
+                    [primary] if fallback_count is None else [primary, backup],
+                )
+                self.assertEqual(
+                    [req.args[0] for req in get.call_args_list],
+                    ["https://www.missevan.com/sound/getdm?soundid=85214",
+                     "https://www.missevan.com/sound/getdm?soundid=85212"],
+                )
+                self.assertEqual(entry["view_count"], 100 if fallback_count is None else fallback_count)
+                self.assertEqual("view_count" in entry["_metric_fetched_at"], fallback_count is not None)
+                self.assertEqual(entry["PaidEpisodesCount"], 2)
+                self.assertEqual(entry["danmaku_uid_count"], 2)
+                self.assertEqual(pending, set())
+
     def test_missevan_requires_known_payment_status_for_every_episode(self) -> None:
         for episode, expected in (
             ({"sound_id": 85214, "need_pay": 0}, 0),
@@ -2953,6 +3004,7 @@ class NullDanmakuRepairTests(unittest.TestCase):
             patch.object(fetch_rank_data, "collect_null_danmaku_ids_from_layers",
                          return_value=({"361", "362"}, {}, payloads)),
             patch.object(fetch_rank_data, "MissevanRequester", return_value=requester),
+            patch.object(fetch_rank_data, "_load_upstash_json") as load_library,
             patch.object(fetch_rank_data.requests, "get") as get,
             patch.object(fetch_rank_data, "write_repaired_danmaku_layers") as publish,
             patch("builtins.print"),
@@ -2964,7 +3016,40 @@ class NullDanmakuRepairTests(unittest.TestCase):
         self.assertEqual(result["failed"], ["361"])
         self.assertEqual(result["repaired"], {"362": 0})
         publish.assert_called_once_with("missevan", "2026-05-28", {"362": 0}, payloads)
+        load_library.assert_not_called()
         get.assert_not_called()
+
+    def test_missevan_repair_shares_one_upstash_read_across_403_targets_and_retries(self) -> None:
+        forbidden = requests.Response()
+        forbidden.status_code = 403
+        requester = Mock()
+        requester.request_json.side_effect = requests.HTTPError(response=forbidden)
+        payloads = {}
+        dm_response = Mock(text='<i><d p="0,0,0,0,0,0,u1"/></i>')
+        with (
+            patch.object(fetch_rank_data, "collect_null_danmaku_ids_from_layers",
+                         return_value=({"361", "362"}, {}, payloads)),
+            patch.object(fetch_rank_data, "MissevanRequester", return_value=requester),
+            patch.object(fetch_rank_data, "_load_upstash_json", return_value={
+                "361": {"paidSoundIds": ["101"]},
+                "362": {"paidSoundIds": ["102"]},
+            }) as load_library,
+            patch.object(fetch_rank_data.requests, "get", side_effect=[
+                requests.Timeout("first episode timed out"), dm_response, dm_response,
+            ]) as get,
+            patch.object(fetch_rank_data.time, "sleep"),
+            patch.object(fetch_rank_data, "write_repaired_danmaku_layers") as publish,
+            patch("builtins.print"),
+        ):
+            result = fetch_rank_data.repair_null_danmaku_for_platform("missevan", "2026-05-28", attempts=1)
+
+        load_library.assert_called_once_with("missevan:info:v2")
+        self.assertEqual([req.args[0].rsplit("=", 1)[1] for req in requester.request_json.call_args_list],
+                         ["361", "362", "361"])
+        self.assertEqual([req.args[0].rsplit("=", 1)[1] for req in get.call_args_list], ["101", "102", "101"])
+        self.assertEqual(result["failed"], [])
+        self.assertEqual(result["repaired"], {"361": 1, "362": 1})
+        publish.assert_called_once_with("missevan", "2026-05-28", {"361": 1, "362": 1}, payloads)
 
 
 class RankRejectionFilteringTests(unittest.TestCase):
@@ -4207,6 +4292,52 @@ class PaidEpisodesCountTests(unittest.TestCase):
         self.assertEqual(entry["PaidEpisodesCount"], 0)
         self.assertEqual(entry["danmaku_uid_count"], 0)
         self.assertNotIn("_danmaku_uid_unavailable_at", entry)
+
+    def test_missevan_danmaku_repair_uses_upstash_only_on_403(self):
+        for status, paid_ids, accepted in (
+            (200, ["99"], True),
+            (403, ["102"], True),
+            (403, [], True),
+            (403, None, False),
+            (403, ["102", "invalid"], False),
+            (404, ["102"], False),
+        ):
+            with self.subTest(status=status, paid_ids=paid_ids):
+                requester = Mock()
+                if status == 200:
+                    requester.request_json.return_value = {
+                        "info": {"episodes": {"episode": [{"sound_id": "101", "need_pay": 1}]}}
+                    }
+                else:
+                    response = requests.Response()
+                    response.status_code = status
+                    requester.request_json.side_effect = requests.HTTPError(response=response)
+                node = {} if paid_ids is None else {"paidSoundIds": paid_ids}
+                with (
+                    patch.object(fetch_rank_data, "_load_upstash_json", return_value={"361": node}) as load_library,
+                    patch.object(fetch_rank_data.requests, "get",
+                                 return_value=Mock(text='<i><d p="0,0,0,0,0,0,u1"/></i>')) as get,
+                    patch.object(fetch_rank_data.time, "sleep"),
+                    patch("builtins.print"),
+                ):
+                    if accepted:
+                        expected_count = 0 if paid_ids == [] else 1
+                        self.assertEqual(
+                            fetch_rank_data.fetch_one_missevan_danmaku_count("361", requester),
+                            ("361", expected_count),
+                        )
+                        if expected_count:
+                            sound_id = "101" if status == 200 else "102"
+                            self.assertEqual(get.call_args.args[0], f"https://www.missevan.com/sound/getdm?soundid={sound_id}")
+                        else:
+                            get.assert_not_called()
+                    else:
+                        with self.assertRaises(requests.HTTPError):
+                            fetch_rank_data.fetch_one_missevan_danmaku_count("361", requester)
+                        get.assert_not_called()
+
+                requester.request_json.assert_called_once_with("https://www.missevan.com/dramaapi/getdrama?drama_id=361")
+                self.assertEqual(load_library.call_count, int(status == 403))
 
     def test_only_danmaku_retries_unknown_payment_and_preserves_missing_counts(self):
         store = {"missevan": {"dramas": {

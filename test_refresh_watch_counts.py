@@ -651,7 +651,7 @@ class ArchiveRetryQueueTests(unittest.TestCase):
     def test_missevan_watchcount_fallback_uses_only_the_first_three_saved_sound_ids(self) -> None:
         for eligible, third_count in ((True, 0), (True, None), (False, None)):
             with self.subTest(eligible=eligible, third_count=third_count):
-                node = {"dramaId": 100, "title": "测试剧", "soundIds": [1, "2", 3, 4]}
+                node = {"dramaId": 100, "title": "测试剧", "soundIds": [1, "2", 3, 4], "paidSoundIds": ["2", "3"]}
                 store = {"100": node}
                 previous = {"name": "旧名称", "view_count": 123, "fetched_at": "2026-07-01T00:00:00+00:00"}
                 cache = {"_meta": {}, "counts": {"100": previous.copy()}}
@@ -677,7 +677,9 @@ class ArchiveRetryQueueTests(unittest.TestCase):
                 query_paths = [request.args[0].split("/dramaapi/")[1] for request in requester.request_json.call_args_list]
                 self.assertEqual(query_paths[:4], ["getdrama?drama_id=100"] * 4)
                 self.assertEqual(query_paths[4:], ["getdramabysound?sound_id=" + str(i) for i in range(1, 4)] if eligible else [])
-                self.assertEqual(store, {"100": {"dramaId": 100, "title": "测试剧", "soundIds": [1, "2", 3, 4]}})
+                self.assertEqual(store["100"]["soundIds"], [1, "2", 3, 4])
+                self.assertEqual(store["100"]["paidSoundIds"], ["2", "3"])
+                self.assertNotIn("100", stats["info_observations"])
                 self.assertEqual(stats["archive_candidates"], {})
                 if third_count is None:
                     self.assertEqual(cache["counts"]["100"], previous)
@@ -1241,7 +1243,7 @@ class InfoRefreshTests(unittest.TestCase):
         self.assertEqual(store["100"]["cover"], "https://cover.test/missevan-completed.jpg")
         self.assertEqual(store["100"]["soundIds"], ["2001"])
 
-    def test_missevan_watchcount_request_also_collects_cover_pricing_and_sound_ids(self) -> None:
+    def test_missevan_watchcount_request_also_collects_cover_pricing_and_paid_sound_ids(self) -> None:
         store = {
             "100": {
                 "dramaId": 100,
@@ -1265,10 +1267,10 @@ class InfoRefreshTests(unittest.TestCase):
                 },
                 "episodes": {
                     "episode": [
-                        {"sound_id": "2002"},
-                        {"sound_id": ""},
-                        {"sound_id": 2001},
-                        {"sound_id": "2002"},
+                        {"sound_id": "2002", "need_pay": 1},
+                        {"sound_id": "2003", "need_pay": 0, "price": 0},
+                        {"sound_id": 2001, "price": "25", "name": "付费番外"},
+                        {"sound_id": "2002", "need_pay": 1},
                     ]
                 },
             }
@@ -1284,7 +1286,7 @@ class InfoRefreshTests(unittest.TestCase):
         ):
             stats = refresh_watch_counts.refresh_missevan_watch_counts()
 
-        requester.request_json.assert_called_once()
+        requester.request_json.assert_called_once_with("https://www.missevan.com/dramaapi/getdrama?drama_id=100")
         self.assertEqual(
             stats["info_observations"],
             {
@@ -1292,18 +1294,20 @@ class InfoRefreshTests(unittest.TestCase):
                     "needpay": True,
                     "is_member": True,
                     "cover": "https://cover.test/missevan-new.jpg",
-                    "soundIds": ["2002", "2001"],
+                    "soundIds": ["2002", "2003", "2001"],
+                    "paidSoundIds": ["2002", "2001"],
                 }
             },
         )
         self.assertEqual(store["100"]["cover"], "https://cover.test/missevan-new.jpg")
-        self.assertEqual(store["100"]["soundIds"], ["2002", "2001"])
+        self.assertEqual(store["100"]["soundIds"], ["2002", "2003", "2001"])
+        self.assertEqual(store["100"]["paidSoundIds"], ["2002", "2001"])
         self.assertEqual(stats["pricing_checked"], 1)
 
     def test_missing_or_empty_episodes_preserve_existing_sound_ids(self) -> None:
-        for info_extra in ({}, {"episodes": {"episode": [{"sound_id": ""}, {}]}}):
+        for info_extra in ({}, {"episodes": {"episode": []}}, {"episodes": {"episode": [{"sound_id": ""}, None]}}):
             with self.subTest(info_extra=info_extra):
-                store = {"100": {"dramaId": 100, "title": "测试", "soundIds": ["old"]}}
+                store = {"100": {"dramaId": 100, "title": "测试", "soundIds": ["old"], "paidSoundIds": ["old"]}}
                 requester = Mock()
                 requester.request_json.return_value = {
                     "info": {
@@ -1324,7 +1328,36 @@ class InfoRefreshTests(unittest.TestCase):
 
                 requester.request_json.assert_called_once()
                 self.assertEqual(store["100"]["soundIds"], ["old"])
+                self.assertEqual(store["100"]["paidSoundIds"], ["old"])
                 self.assertNotIn("soundIds", stats["info_observations"]["100"])
+                self.assertNotIn("paidSoundIds", stats["info_observations"]["100"])
+
+    def test_missevan_only_clears_paid_sound_ids_when_all_episodes_are_confirmed_free(self) -> None:
+        for episode, expected_paid_ids in (({"need_pay": 0}, []), ({}, ["2001"])):
+            with self.subTest(episode=episode):
+                store = {"100": {"dramaId": 100, "title": "测试", "paidSoundIds": ["2001"]}}
+                requester = Mock(request_count=1, last_backoff_seconds=0)
+                requester.request_json.return_value = {
+                    "info": {
+                        "drama": {"id": 100, "name": "测试", "view_count": 10},
+                        "episodes": {"episode": [{"sound_id": "2001", **episode}]},
+                    }
+                }
+                with (
+                    patch.object(refresh_watch_counts, "load_json", return_value=store),
+                    patch.object(refresh_watch_counts, "load_cache", return_value={"_meta": {}, "counts": {}}),
+                    patch.object(refresh_watch_counts, "MissevanRequester", return_value=requester),
+                    patch.object(refresh_watch_counts, "save_cache"),
+                    patch.object(refresh_watch_counts, "save_missevan_store"),
+                ):
+                    stats = refresh_watch_counts.refresh_missevan_watch_counts()
+
+                requester.request_json.assert_called_once()
+                self.assertEqual(store["100"]["paidSoundIds"], expected_paid_ids)
+                self.assertEqual(
+                    stats["info_observations"]["100"].get("paidSoundIds"),
+                    [] if "need_pay" in episode else None,
+                )
 
     def test_manbo_watchcount_request_also_collects_cover_pricing_and_sound_ids(self) -> None:
         record = {
@@ -1555,6 +1588,7 @@ class InfoRefreshTests(unittest.TestCase):
                         "needpay": True,
                         "cover": "https://cover.test/missevan-remote.jpg",
                         "soundIds": ["2002", "2001"],
+                        "paidSoundIds": ["2001"],
                         "createTime": "2026.08",
                     }
                 },
@@ -1573,6 +1607,8 @@ class InfoRefreshTests(unittest.TestCase):
         self.assertTrue(saved["100"]["needpay"])
         self.assertEqual(saved["100"]["cover"], "https://cover.test/missevan-remote.jpg")
         self.assertEqual(saved["100"]["soundIds"], ["2002", "2001"])
+        self.assertEqual(saved["100"]["paidSoundIds"], ["2001"])
+        self.assertEqual(json.loads(remote_values["missevan:info:v2"])["100"]["paidSoundIds"], ["2001"])
         self.assertEqual(saved["100"]["createTime"], "2026.09")
         self.assertEqual([command[0] for command in commands[:4]], ["GET", "EVAL", "GET", "EVAL"])
         self.assertEqual(

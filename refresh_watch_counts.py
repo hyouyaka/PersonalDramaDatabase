@@ -32,6 +32,7 @@ from platform_sync import (
     iter_missevan_nodes,
     load_cache,
     load_json,
+    missevan_paid_sound_ids,
     missevan_view_count,
     normalize,
     pick_first_episode_month,
@@ -531,6 +532,13 @@ def refresh_missevan_watch_counts(
         sound_ids = all_sound_ids(info)
         if sound_ids:
             info_fields["soundIds"] = sound_ids
+        episode_groups = info.get("episodes")
+        episode_rows = episode_groups.get("episode") if isinstance(episode_groups, dict) else None
+        # An empty catalog does not establish that the drama has no paid episodes.
+        if episode_rows:
+            paid_sound_ids = missevan_paid_sound_ids(episode_rows)
+            if paid_sound_ids is not None:
+                info_fields["paidSoundIds"] = paid_sound_ids
         contexts = drama_contexts.get(drama_id, [])
         needs_create_time = not any(
             normalize(context_node.get("createTime"))

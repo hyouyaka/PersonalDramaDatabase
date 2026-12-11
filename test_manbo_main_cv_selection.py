@@ -38,6 +38,49 @@ class ManboMainCvSelectionTests(unittest.TestCase):
         self.assertFalse(record["mainCvReviewRequired"])
         self.assertEqual(record["mainCvSource"], "api_main")
 
+    def test_primary_list_excludes_narrators_before_deduplicating_actors(self):
+        for role in ("旁白", "报幕", "画外音", "旁白 / 画外音", "旁白|画外音", "旁白｜画外音",
+                     "旁白 画外音", " 旁白 画外音"):
+            with self.subTest(role=role):
+                main = [actor(1, role=f"饰:{role}"), actor(2), actor(1), actor(3)]
+                with patch.object(metadata, "extract_manbo_intro_cv_candidates") as intro:
+                    record = self.build({"cvPerformMainRespList": main})
+                self.assertEqual(record["mainCvIds"], [2, 1, 3])
+                self.assertEqual(record["mainCvRoleNames"], ["角色2", "角色1", "角色3"])
+                self.assertEqual(record["mainCvSource"], "api_main")
+                self.assertFalse(record["mainCvReviewRequired"])
+                intro.assert_not_called()
+
+    def test_narrator_only_primary_preserves_existing_leads_and_requires_review(self):
+        old = {"dramaId": "123", "mainCvIds": [1, 2], "mainCvNames": ["甲", "乙"]}
+        for role in ("画外音", "旁白|画外音", "旁白｜画外音"):
+            with self.subTest(role=role):
+                record = self.build({"cvPerformMainRespList": [actor(3, role=f"饰:{role}")]}, old)
+                self.assertEqual(record["mainCvIds"], [1, 2])
+                self.assertEqual(record["mainCvNames"], ["甲", "乙"])
+                self.assertEqual(record["mainCvSource"], "preserved")
+                self.assertTrue(record["mainCvReviewRequired"])
+
+    def test_primary_list_keeps_roles_that_include_a_character_and_narration(self):
+        for role, display in (
+            ("画外音 / 角色1", "画外音 / 角色1"),
+            ("画外音|角色1", "画外音 / 角色1"),
+            ("画外音｜角色1", "画外音 / 角色1"),
+            ("饰:旁白 角色甲", "旁白角色甲"),
+        ):
+            with self.subTest(role=role):
+                record = self.build({"cvPerformMainRespList": [actor(1, role=role)]})
+                self.assertEqual(record["mainCvIds"], [1])
+                self.assertEqual(record["mainCvRoleNames"], [display])
+
+    def test_manual_override_can_keep_narrator_from_primary_list(self):
+        record = self.build({"cvPerformMainRespList": [
+            actor(3053261148187, role="饰:画外音"), actor(1842233442307),
+        ]}, {"dramaId": "2069403049792634966"})
+        self.assertEqual(record["mainCvIds"], [1842233442307, 3053261148187])
+        self.assertEqual(record["mainCvRoleNames"], ["角色1842233442307", "画外音"])
+        self.assertEqual(record["mainCvSource"], "manual")
+
     def test_one_valid_primary_actor_is_not_padded_from_full_list_or_intro(self):
         with patch.object(metadata, "extract_manbo_intro_cv_candidates") as intro:
             record = self.build({"cvPerformMainRespList": [actor(2)],
@@ -118,6 +161,38 @@ class ManboMainCvSelectionTests(unittest.TestCase):
                 self.assertEqual(record["mainCvIds"], [1, 2])
                 self.assertTrue(record["mainCvReviewRequired"])
                 self.assertEqual(record["mainCvSource"], "legacy")
+
+    def test_legacy_fallback_filters_narrators_before_limiting_unique_actors(self):
+        narrators = [actor(1, role="旁白|画外音"), actor(90, role="旁白｜画外音"), actor(91, role="画外音"),
+                     actor(92, role="饰:旁白 画外音")]
+        cast = [actor(1, role="饰:旁白 角色甲"), actor("1"), actor(2), actor(3)]
+        for legacy_actors, expected in ((cast, [1, 2]), (cast[:2], [1]), ([], [])):
+            with self.subTest(expected=expected):
+                record = self.build({
+                    "cvPerformMainRespList": narrators,
+                    "cvRespList": narrators + legacy_actors,
+                })
+                self.assertEqual(record["mainCvIds"], expected)
+                self.assertEqual(record["mainCvRoleNames"], ["旁白角色甲", "角色2"][:len(expected)])
+                self.assertEqual(record["mainCvSource"], "legacy")
+                self.assertTrue(record["mainCvReviewRequired"])
+
+    def test_fullwidth_cv_prefix_is_normalized_for_primary_and_legacy_roles(self):
+        cast = [actor(90, role="ＣＶ： 旁白 画外音"), actor(1, role="ＣＶ： 旁白 角色甲")]
+        for field, source in (("cvPerformMainRespList", "api_main"), ("cvRespList", "legacy")):
+            with self.subTest(source=source):
+                record = self.build({field: cast})
+                self.assertEqual(record["mainCvIds"], [1])
+                self.assertEqual(record["mainCvRoleNames"], ["旁白角色甲"])
+                self.assertEqual(record["mainCvSource"], source)
+
+    def test_primary_and_legacy_keep_voiceover_in_mixed_role_display(self):
+        cast = [actor(90, role="画外音"), actor(1, role="画外音 / 角色1")]
+        for field in ("cvPerformMainRespList", "cvRespList"):
+            with self.subTest(field=field):
+                record = self.build({field: cast})
+                self.assertEqual(record["mainCvIds"], [1])
+                self.assertEqual(record["mainCvRoleNames"], ["画外音 / 角色1"])
 
     def test_valid_primary_replaces_old_cast_and_clears_review(self):
         old = self.build({"cvRespList": [actor(1), actor(2)]})

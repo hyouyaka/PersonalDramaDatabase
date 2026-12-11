@@ -35,6 +35,7 @@ from platform_sync import (
     MISSEVAN_CATALOG_NAME_BY_ID,
     MISSEVAN_COUNTS_PATH,
     MISSEVAN_INFO_PATH,
+    NARRATOR_ROLES,
     SQLITE_PATH,
     UNKNOWN_MAIN_CV_MARKER,
     all_sound_ids,
@@ -43,11 +44,11 @@ from platform_sync import (
     build_missevan_main_cv_entries,
     build_missevan_cv_entries,
     checked_missevan_info,
+    clean_role_name,
     fetch_missevan_fallback_view_count,
     finalize_series_titles,
     first_main_episode_sound_id,
     infer_type_from_labels,
-    is_narrator_role,
     is_numeric_drama_id,
     is_excluded_drama,
     is_blocked_manbo_producer,
@@ -64,6 +65,7 @@ from platform_sync import (
     manbo_main_cv_entries,
     normalize,
     normalize_match,
+    normalize_text_for_match,
     pick_first_episode_month,
     preferred_sound_id,
     request_manbo_json,
@@ -453,12 +455,13 @@ def extract_missevan_intro_cv_identity(value: object) -> tuple[str, str]:
     return display_name, account_name
 
 
-def is_missevan_intro_narrator_role(role_name: object) -> bool:
-    role = normalize(role_name)
-    if is_narrator_role(role):
+def is_missevan_intro_narrator_role(role_name: object, *, voiceover_is_narration: bool = False) -> bool:
+    role = re.sub(r"^(?:饰|cv)[:：]\s*", "", normalize_text_for_match(role_name), flags=re.I)
+    narrator_roles = NARRATOR_ROLES | {"画外音"} if voiceover_is_narration else NARRATOR_ROLES
+    if clean_role_name(role) in narrator_roles:
         return True
-    parts = [normalize(part) for part in re.split(r"[/／、，,\s]+", role) if normalize(part)]
-    return bool(parts) and all(is_narrator_role(part) for part in parts)
+    parts = [normalize(part) for part in re.split(r"[/／|｜、，,\s]+", role) if normalize(part)]
+    return bool(parts) and all(clean_role_name(part) in narrator_roles for part in parts)
 
 
 def is_missevan_intro_staff_role(role_name: object) -> bool:
@@ -473,7 +476,9 @@ def has_missevan_intro_credit_text(value: str) -> bool:
     return any(char.isalnum() for char in value)
 
 
-def extract_missevan_intro_cv_candidates(intro: object, *, limit: int = 2) -> list[dict]:
+def extract_missevan_intro_cv_candidates(
+    intro: object, *, limit: int = 2, voiceover_is_narration: bool = False,
+) -> list[dict]:
     lines = missevan_intro_text_lines(intro)
     candidates: list[dict] = []
     in_cv_section = False
@@ -496,7 +501,10 @@ def extract_missevan_intro_cv_candidates(intro: object, *, limit: int = 2) -> li
         role_name = normalize(match.group("role"))
         if not has_missevan_intro_credit_text(role_name):
             continue
-        if is_missevan_intro_narrator_role(role_name) or is_missevan_intro_staff_role(role_name):
+        if (
+            is_missevan_intro_narrator_role(role_name, voiceover_is_narration=voiceover_is_narration)
+            or is_missevan_intro_staff_role(role_name)
+        ):
             continue
         display_name, account_name = extract_missevan_intro_cv_identity(match.group("cv"))
         if not has_missevan_intro_credit_text(display_name):
@@ -1409,6 +1417,8 @@ def refresh_missevan(
                 raise
         updated_node = apply_missevan_record_field_overrides(updated_node, drama_id)
         updated_node["createTime"] = create_month
+        if "paidSoundIds" in node:
+            updated_node["paidSoundIds"] = node["paidSoundIds"]
 
         catalog = updated_node.get("catalog")
         if catalog is None:
@@ -1499,7 +1509,7 @@ def upsert_missevan_drama_ids(
 
 
 def extract_manbo_intro_cv_candidates(desc: object, *, limit: int = 2) -> list[dict]:
-    candidates = extract_missevan_intro_cv_candidates(desc, limit=limit)
+    candidates = extract_missevan_intro_cv_candidates(desc, limit=limit, voiceover_is_narration=True)
     # Manbo also embeds credits inline: 梵叶（旁白）、一礼（楚淮予）等精彩演绎。
     for line in missevan_intro_text_lines(desc):
         if not re.search(r"演绎|配音|饰演|领衔|主演|(?:演员|主役|CV|CAST)\s*[：:]", line, re.I):
@@ -1511,7 +1521,11 @@ def extract_manbo_intro_cv_candidates(desc: object, *, limit: int = 2) -> list[d
             role = normalize(match.group("role"))
             credit_name = MANBO_INTRO_CREDIT_LABEL_PATTERN.sub("", normalize(match.group("cv")))
             name = clean_missevan_intro_cv_name(credit_name)
-            if not name or is_missevan_intro_narrator_role(role) or is_missevan_intro_staff_role(role):
+            if (
+                not name
+                or is_missevan_intro_narrator_role(role, voiceover_is_narration=True)
+                or is_missevan_intro_staff_role(role)
+            ):
                 continue
             if all(normalize_match(row["display_name"]) != normalize_match(name) for row in candidates):
                 candidates.append({"display_name": name, "role_name": role})
@@ -1551,7 +1565,10 @@ def apply_manbo_intro_cv_fallback(
     if manbo_has_unknown_main_cv(record) or drama_id in MANBO_MAINCV_OVERRIDES:
         return record
     original_entries = manbo_main_cv_entries(record)
-    entries = [entry for entry in original_entries if not is_missevan_intro_narrator_role(entry["role_name"])]
+    entries = [
+        entry for entry in original_entries
+        if not is_missevan_intro_narrator_role(entry["role_name"], voiceover_is_narration=True)
+    ]
     limit = 4 if int(record.get("type") or 0) == 3 else 2
     if len(entries) >= limit:
         return record
@@ -1597,6 +1614,17 @@ def apply_manbo_intro_cv_fallback(
     return updated
 
 
+def _select_manbo_cast(entries: list[dict], *, include_narrators: bool = False) -> list[dict]:
+    by_cv_id: dict[int, dict] = {}
+    for entry in entries:
+        if not include_narrators and is_missevan_intro_narrator_role(
+            entry["raw_role_name"], voiceover_is_narration=True,
+        ):
+            continue
+        by_cv_id.setdefault(entry["cv_id"], entry)
+    return list(by_cv_id.values())
+
+
 def build_manbo_record(
     record: dict, payload: dict, manbo_cv_name_map: dict[int, str] | None = None,
     *, combined_map: dict | None = None, search_cv=None,
@@ -1615,13 +1643,11 @@ def build_manbo_record(
     main_entries = []
     override_main = MANBO_MAINCV_OVERRIDES.get(str(record.get("dramaId") or ""))
     primary_entries = []
-    seen_primary_ids = set()
     primary_rows = data.get("cvPerformMainRespList")
     if isinstance(primary_rows, list):
-        for entry in build_manbo_cv_entries({"cvRespList": primary_rows}):
-            if entry["cv_id"] not in seen_primary_ids:
-                primary_entries.append(entry)
-                seen_primary_ids.add(entry["cv_id"])
+        primary_entries = _select_manbo_cast(
+            build_manbo_cv_entries({"cvRespList": primary_rows}), include_narrators=bool(override_main),
+        )
     preserve_main_cvs = False
     review_required = False
     cv_source = "manual"
@@ -1654,8 +1680,8 @@ def build_manbo_record(
         preserve_main_cvs = bool(manbo_main_cv_entries(record))
         cv_source = "preserved" if preserve_main_cvs else "legacy"
         if not preserve_main_cvs:
-            # Temporary fallback for a new drama: two actors, regardless of genre.
-            main_entries = select_main_cv_entries(entries, 4)
+            # Temporary fallback for a new drama: up to two actors, regardless of genre.
+            main_entries = _select_manbo_cast(entries)[:2]
     override = MANBO_CATALOG_OVERRIDES.get(normalize(record.get("normalizedName") or record.get("name") or data.get("title")))
     if override is not None:
         final_catalog = int(override["catalog"])
